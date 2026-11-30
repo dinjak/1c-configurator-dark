@@ -62,6 +62,44 @@ uint64_t ticks_to_ms(uint64_t ticks, uint64_t freq) {
 
 uint32_t sat32(uint64_t v) { return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(v); }
 
+Timeline::Result Timeline::add(uint32_t bucket, Field f, uint32_t floor, bool* lost) {
+  *lost = false;
+  if (bucket >= kMaxBucket) return kTooFar;
+  const uint64_t tag = static_cast<uint64_t>(bucket) + 1;
+  std::atomic<uint64_t>& cell = c_[bucket & (kBuckets - 1)][f];
+  uint64_t cur = cell.load(std::memory_order_relaxed);
+  for (;;) {
+    const uint64_t ctag = cur >> kCountBits;
+    uint64_t next;
+    if (ctag == tag) {
+      if ((cur & kCountMax) == kCountMax) break;  // насыщение: слово не меняется
+      next = cur + 1;
+    } else if (ctag < tag) {
+      next = (tag << kCountBits) | 1;
+    } else {
+      return kStale;
+    }
+    if (cell.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
+      if (ctag != 0 && ctag < tag && ctag - 1 >= floor) *lost = true;
+      break;
+    }
+  }
+  return bucket < floor ? kLate : kAdded;
+}
+
+void Timeline::clear() {
+  for (uint32_t i = 0; i < kBuckets; ++i) {
+    for (uint32_t f = 0; f < kFields; ++f) c_[i][f].store(0, std::memory_order_relaxed);
+  }
+}
+
+uint32_t offset_class(double off) {
+  if (off == 0.0) return kOffset0;  // −0.0 == 0.0
+  if (off == 1.0) return kOffset1;
+  if (off > 0.0 && off < 1.0) return kOffsetMid;
+  return kOffsetBad;  // NaN — тоже сюда
+}
+
 uint32_t log2_bin(uint64_t v, uint32_t nbins) {
   if (nbins == 0) return 0;
   uint32_t b = 0;

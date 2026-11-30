@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+#include "core/dtstart.h"
 #include "core/probe_stats.h"
 #include "probe/snapshot.h"
 #include "tests/test.h"
@@ -115,16 +116,161 @@ TEST(probe_time_conversion) {
   CHECK_EQ(probe::sat32(7), 7u);
 }
 
-TEST(probe_timeline_buckets) {
-  CHECK(g_tl.add(0, probe::Timeline::kNewPtr));
-  CHECK(g_tl.add(249, probe::Timeline::kNewPtr));
-  CHECK(g_tl.add(250, probe::Timeline::kNewHash));
-  CHECK(g_tl.add(4096 * 250 - 1, probe::Timeline::kGlyphRuns));
-  CHECK(!g_tl.add(4096 * 250, probe::Timeline::kGlyphRuns));  // переполнение
-  CHECK_EQ(g_tl.get(0, probe::Timeline::kNewPtr), 2u);
-  CHECK_EQ(g_tl.get(1, probe::Timeline::kNewHash), 1u);
-  CHECK_EQ(g_tl.get(1, probe::Timeline::kNewPtr), 0u);
-  CHECK_EQ(g_tl.get(4095, probe::Timeline::kGlyphRuns), 1u);
+namespace {
+
+// Ячейка шкалы → (корзина, счётчик); пустая — корзина kNone.
+void tl_cell(uint32_t cell, probe::Timeline::Field f, uint32_t* bucket, uint32_t* count) {
+  if (!snap::tl_unpack(g_tl.raw(cell, f), bucket, count)) *bucket = probe::kNone;
+}
+
+}  // namespace
+
+TEST(probe_timeline_ring) {
+  typedef probe::Timeline T;
+  g_tl.clear();
+  bool lost = true;
+  uint32_t b = 0, n = 0;
+  CHECK_EQ(g_tl.add(0, T::kNewPtr, 0, &lost), T::kAdded);
+  CHECK(!lost);
+  CHECK_EQ(g_tl.add(0, T::kNewPtr, 0, &lost), T::kAdded);
+  CHECK_EQ(g_tl.add(1, T::kNewHash, 0, &lost), T::kAdded);
+  tl_cell(0, T::kNewPtr, &b, &n);
+  CHECK(b == 0 && n == 2);
+  tl_cell(1, T::kNewHash, &b, &n);
+  CHECK(b == 1 && n == 1);
+  tl_cell(1, T::kNewPtr, &b, &n);
+  CHECK_EQ(b, probe::kNone);  // другое поле той же ячейки не тронуто
+
+  // Вытеснение: корзина 4096 занимает ячейку 0; вытесненная 0 ≥ floor 0 — lost.
+  CHECK_EQ(g_tl.add(4096, T::kNewPtr, 0, &lost), T::kAdded);
+  CHECK(lost);
+  tl_cell(0, T::kNewPtr, &b, &n);
+  CHECK(b == 4096 && n == 1);
+  // Вытесненная корзина 1 < floor 4097 (уже выдана дампом) — не lost.
+  CHECK_EQ(g_tl.add(4097, T::kNewHash, 4097, &lost), T::kAdded);
+  CHECK(!lost);
+  tl_cell(1, T::kNewHash, &b, &n);
+  CHECK(b == 4097 && n == 1);
+
+  // kStale: в ячейке более поздняя корзина — запись отброшена, ячейка не меняется.
+  CHECK_EQ(g_tl.add(0, T::kNewPtr, 0, &lost), T::kStale);
+  CHECK(!lost);
+  tl_cell(0, T::kNewPtr, &b, &n);
+  CHECK(b == 4096 && n == 1);
+
+  // kLate: корзина < floor — запись сделана.
+  CHECK_EQ(g_tl.add(5, T::kGlyphRuns, 10, &lost), T::kLate);
+  tl_cell(5, T::kGlyphRuns, &b, &n);
+  CHECK(b == 5 && n == 1);
+
+  // kTooFar: номер не помещается в 24 бита (b ≥ 2^24 − 2).
+  CHECK_EQ(g_tl.add((1u << 24) - 2, T::kPatternCalls, 0, &lost), T::kTooFar);
+  CHECK_EQ(g_tl.add(0xFFFFFFFFu, T::kPatternCalls, 0, &lost), T::kTooFar);
+  const uint32_t top = (1u << 24) - 3;
+  CHECK_EQ(g_tl.add(top, T::kPatternCalls, 0, &lost), T::kAdded);
+  tl_cell(top & (T::kBuckets - 1), T::kPatternCalls, &b, &n);
+  CHECK(b == top && n == 1);
+
+  // Насыщение счётчика 40 бит.
+  g_tl.set_raw(7, T::kGlyphRuns, (8ull << T::kCountBits) | T::kCountMax);
+  CHECK_EQ(g_tl.add(7, T::kGlyphRuns, 0, &lost), T::kAdded);
+  CHECK_EQ(g_tl.raw(7, T::kGlyphRuns), (8ull << T::kCountBits) | T::kCountMax);
+}
+
+TEST(probe_timeline_unpack) {
+  uint32_t b = 1, n = 1;
+  CHECK(!snap::tl_unpack(0, &b, &n));
+  CHECK(snap::tl_unpack((6ull << snap::kTlCountBits) | 7, &b, &n));
+  CHECK(b == 5 && n == 7);
+  // Счётчик больше 32 бит — насыщение при распаковке.
+  CHECK(snap::tl_unpack((1ull << snap::kTlCountBits) | 0x123456789ull, &b, &n));
+  CHECK(b == 0 && n == 0xFFFFFFFFu);
+  CHECK(snap::tl_unpack(0xFFFFFF0000000001ull, &b, &n));
+  CHECK(b == 0xFFFFFEu && n == 1);
+}
+
+namespace {
+
+const uint32_t kTlPerThread = 102400;  // кратно kTlSpan
+const uint32_t kTlSpan = 64;  // корзины 0..63, без вытеснения
+volatile LONG g_tl_bad = 0;
+
+DWORD WINAPI tl_worker(LPVOID) {
+  for (uint32_t i = 0; i < kTlPerThread; ++i) {
+    bool lost = false;
+    probe::Timeline::Result r = g_tl.add(i % kTlSpan, static_cast<probe::Timeline::Field>(i % 4), 0, &lost);
+    if (r != probe::Timeline::kAdded || lost) InterlockedIncrement(&g_tl_bad);
+  }
+  return 0;
+}
+
+}  // namespace
+
+TEST(probe_timeline_multithread) {
+  // Четыре потока в одни ячейки: суммы точные, ничего не потеряно.
+  g_tl.clear();
+  HANDLE th[4];
+  for (int i = 0; i < 4; ++i) th[i] = CreateThread(nullptr, 0, tl_worker, nullptr, 0, nullptr);
+  WaitForMultipleObjects(4, th, TRUE, INFINITE);
+  for (int i = 0; i < 4; ++i) CloseHandle(th[i]);
+  CHECK_EQ(g_tl_bad, 0);
+  uint64_t total = 0;
+  bool exact = true;
+  for (uint32_t c = 0; c < kTlSpan; ++c) {
+    for (uint32_t f = 0; f < probe::Timeline::kFields; ++f) {
+      uint32_t b = 0, n = 0;
+      bool full = snap::tl_unpack(g_tl.raw(c, f), &b, &n);
+      // Ячейка c, поле f получает вызовы i с i % 64 == c и i % 4 == f.
+      uint32_t expect = (c % 4 == f) ? 4 * (kTlPerThread / kTlSpan) : 0;
+      if (expect != 0 && (!full || b != c || n != expect)) exact = false;
+      if (expect == 0 && full) exact = false;
+      total += n;
+    }
+  }
+  CHECK(exact);
+  CHECK_EQ(total, 4ull * (kTlPerThread / kTlSpan) * kTlSpan);
+}
+
+TEST(probe_fill_key) {
+  uint32_t rgba = 0;
+  uint16_t page = 0;
+  uint8_t kind = 0;
+  uint64_t k = probe::fill_key(0x11223344u, probe::kNoPage, 5);
+  CHECK(k != 0);
+  probe::fill_unpack(k, &rgba, &page, &kind);
+  CHECK(rgba == 0x11223344u && page == probe::kNoPage && kind == 5);
+  k = probe::fill_key(0, 0, 0);
+  CHECK(k != 0);  // страница + 1 — ключ никогда не 0
+  probe::fill_unpack(k, &rgba, &page, &kind);
+  CHECK(rgba == 0 && page == 0 && kind == 0);
+  k = probe::fill_key(0xFFFFFFFFu, 1023, 3);
+  probe::fill_unpack(k, &rgba, &page, &kind);
+  CHECK(rgba == 0xFFFFFFFFu && page == 1023 && kind == 3);
+  // Один цвет и вызывающий, разные виды — разные ключи.
+  CHECK(probe::fill_key(0xFF, 7, 0) != probe::fill_key(0xFF, 7, 5));
+}
+
+TEST(probe_offset_class) {
+  CHECK_EQ(probe::offset_class(0.0), static_cast<uint32_t>(probe::kOffset0));
+  CHECK_EQ(probe::offset_class(-0.0), static_cast<uint32_t>(probe::kOffset0));
+  CHECK_EQ(probe::offset_class(1.0), static_cast<uint32_t>(probe::kOffset1));
+  CHECK_EQ(probe::offset_class(0.5), static_cast<uint32_t>(probe::kOffsetMid));
+  volatile double z = 0.0;
+  CHECK_EQ(probe::offset_class(z / z), static_cast<uint32_t>(probe::kOffsetBad));
+  CHECK_EQ(probe::offset_class(-0.1), static_cast<uint32_t>(probe::kOffsetBad));
+  CHECK_EQ(probe::offset_class(1.1), static_cast<uint32_t>(probe::kOffsetBad));
+}
+
+TEST(probe_start_codes) {
+  CHECK(!start_keep_loaded(0));
+  CHECK(!start_keep_loaded(1));
+  CHECK(!start_keep_loaded(5));
+  CHECK(start_keep_loaded(0x103));
+  CHECK_EQ(start_reason(0), 0u);
+  CHECK_EQ(start_reason(1), 1u);
+  CHECK_EQ(start_reason(5), 5u);
+  CHECK_EQ(start_reason(0x103), 3u);
+  CHECK_EQ(kStartKeepLoaded | 4u, 0x104u);
 }
 
 TEST(probe_log2_bins) {
@@ -326,6 +472,34 @@ TEST(probe_snapshot_tables) {
   CHECK(strcmp(snap::kCounterNames[snap::kLayoutRuns], "runs") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kCounters - 1], "decisive20") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kColorInexact], "color_inexact") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kSetRgbCalls], "set_rgb_calls") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kStopRgbaCalls], "stop_rgba_calls") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kFillInexact], "fill_inexact") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kStopOffset0], "stop_offset0") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kStopOffsetBad], "stop_offset_bad") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kTimelineLate], "timeline_late") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kEpochCounters - 1], "timeline_late") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kTimelineOverflow], "timeline_overflow") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kNamesFull], "names_full") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kFillsFull], "fills_full") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kTimelineLost], "timeline_lost") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kOverflowEnd - 1], "timeline_lost") == 0);
+  // Восемь хуков: прежние три на своих местах, новые — в конце.
+  CHECK_EQ(static_cast<uint32_t>(snap::kHooks), 8u);
+  for (uint32_t i = 0; i < snap::kHooks; ++i) CHECK(snap::kHookNames[i] != nullptr);
+  CHECK(strcmp(snap::kHookNames[snap::kHookRgba], "cairo_set_source_rgba") == 0);
+  CHECK(strcmp(snap::kHookNames[snap::kHookSetRgb], "cairo_set_source_rgb") == 0);
+  CHECK(strcmp(snap::kHookNames[snap::kHookPatRgb], "cairo_pattern_create_rgb") == 0);
+  CHECK(strcmp(snap::kHookNames[snap::kHookPatRgba], "cairo_pattern_create_rgba") == 0);
+  CHECK(strcmp(snap::kHookNames[snap::kHookStopRgb], "cairo_pattern_add_color_stop_rgb") == 0);
+  CHECK(strcmp(snap::kHookNames[snap::kHookStopRgba], "cairo_pattern_add_color_stop_rgba") == 0);
+  // Шесть видов заливок.
+  CHECK_EQ(static_cast<uint32_t>(snap::kFillKinds), 6u);
+  for (uint32_t i = 0; i < snap::kFillKinds; ++i) CHECK(snap::kFillKindNames[i] != nullptr);
+  CHECK(strcmp(snap::kFillKindNames[snap::kFillSetRgb], "set_source_rgb") == 0);
+  CHECK(strcmp(snap::kFillKindNames[snap::kFillStopRgba], "color_stop_rgba") == 0);
+  CHECK(strcmp(snap::kFillKindNames[snap::kFillSetRgba], "set_source_rgba") == 0);
+  CHECK_EQ(snap::kVersion, 2u);
 }
 
 TEST(probe_dll_outside_1c) {

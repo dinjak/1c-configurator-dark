@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 
+#include "core/dtstart.h"
 #include "probe/snapshot.h"
 
 namespace {
@@ -33,6 +34,7 @@ enum : int {
   kForeign = 16,
   kBusy = 17,
   kDumpFailed = 18,
+  kStartKept = 19,  // DtStart не завершён, модуль оставлен в процессе
 };
 
 #if defined(_M_X64)
@@ -68,8 +70,8 @@ const DWORD kFreeTimeoutMs = 10000;
 const DWORD kDumpTimeoutMs = 5000;
 const DWORD kMaxDllBytes = 16u << 20;
 
-// Коды DtStart — те же, что в theme/theme.cpp и probe/probe.cpp.
-const DWORD kDtStartAlready = 1;
+// Коды DtStart — core/dtstart.h (те же, что в theme/theme.cpp и probe/probe.cpp).
+const DWORD kDtStartAlready = dt::kStartAlready;
 
 // Права после всех проверок: удалённый поток, строка пути, чтение заголовка модуля.
 const DWORD kWriteAccess = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
@@ -146,9 +148,10 @@ const wchar_t kUsageText[] =
     L"сам наблюдает окно 25 с. DLL берётся только из каталога загрузчика.\n"
     L"Коды выхода: 0 успех, 2 использование, 3 нет цели, 4 цель неоднозначна,\n"
     L"5 окно не простояло 25 с, 6 битность, 7 DLL, 10 уже загружено, 11 WinAPI,\n"
-    L"12 DtStart, 13 не загружено, 14 DtStop, 15 модуль остался, 16 чужой модуль,\n"
-    L"17 над pid уже идёт операция другого загрузчика,\n"
-    L"18 probe-dump: DtDump не завершился за 5 с, вернул ошибку или снимок не прошёл проверку.\n";
+    L"12 DtStart вернул ошибку (DLL выгружена), 13 не загружено, 14 DtStop, 15 модуль остался,\n"
+    L"16 чужой модуль, 17 над pid уже идёт операция другого загрузчика,\n"
+    L"18 probe-dump: DtDump не завершился за 5 с, вернул ошибку или снимок не прошёл проверку,\n"
+    L"19 DtStart не завершён, модуль оставлен в процессе (выгрузка — unload / probe-unload).\n";
 
 int usage() {
   write_text(STD_OUTPUT_HANDLE, kUsageText);
@@ -1059,13 +1062,21 @@ int start_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll) {
 
   // DtStart по RVA из файла, не GetProcAddress у себя.
   r = remote_call(proc, base + dll.rva_start, nullptr, kStartTimeoutMs, &code, &err);
+  const wchar_t* unload_cmd = kind == kTheme ? L"unload" : L"probe-unload";
   if (r == kCallTimeout) {
-    return fail(kStartFailed, L"DtStart в pid %lu не завершился за %lu с; модуль оставлен, выгрузка — unload",
-                t.pid, kStartTimeoutMs / 1000);
+    return fail(kStartKept, L"DtStart в pid %lu не завершился за %lu с; модуль оставлен в процессе, выгрузка — %s",
+                t.pid, kStartTimeoutMs / 1000, unload_cmd);
   }
   if (r == kCallError) {
     free_module(proc, t.pid, kind, dll, base);
     return fail(kWinApi, L"поток DtStart в pid %lu: ошибка %lu", t.pid, err);
+  }
+  if (dt::start_keep_loaded(code)) {
+    // Поток не вышел из хука: FreeLibrary нельзя, DtStop дождётся его при выгрузке.
+    return fail(kStartKept,
+                L"DtStart в pid %lu не завершён (причина %lu, код 0x%lx): поток не вышел из хука, модуль "
+                L"оставлен в процессе; выгрузка — %s",
+                t.pid, dt::start_reason(code), code, unload_cmd);
   }
   if (code != 0) {
     int fr = free_module(proc, t.pid, kind, dll, base);
@@ -1289,7 +1300,10 @@ bool snapshot_valid(dt::snap::ProbeSnapshot* s) {
   if (s->magic != kMagic || s->version != kVersion || s->size != sizeof(ProbeSnapshot) || s->machine != kMachine) {
     return false;
   }
-  if (s->nsurfaces > kSurfaces || s->ncolors > kColors || s->nalpha > kAlpha || s->nnames > kNames) return false;
+  if (s->nsurfaces > kSurfaces || s->ncolors > kColors || s->nalpha > kAlpha || s->nnames > kNames ||
+      s->nfills > kFills) {
+    return false;
+  }
   for (uint32_t i = 0; i < kNames; ++i) s->names[i][kNameLen - 1] = 0;
   return true;
 }
@@ -1298,7 +1312,7 @@ void print_snapshot(const dt::snap::ProbeSnapshot& s) {
   using namespace dt::snap;
   bool top = true;
   jput(L'{');
-  jkv(&top, "schema", 1);
+  jkv(&top, "schema", s.version);
   jkey(&top, "arch");
   jput(L'"');
   jraw(kArch);
@@ -1417,6 +1431,26 @@ void print_snapshot(const dt::snap::ProbeSnapshot& s) {
   jput(L']');
   jraw(L"\n");
 
+  jkey(&top, "fills");
+  jput(L'[');
+  for (uint32_t i = 0; i < s.nfills; ++i) {
+    const SnapFill& o = s.fills[i];
+    if (i != 0) jraw(L",\n");
+    f = true;
+    jput(L'{');
+    jkey(&f, "kind");
+    jstr(o.kind < kFillKinds ? kFillKindNames[o.kind] : "unknown");
+    jkey(&f, "rgba");
+    jhex(o.rgba);
+    jkey(&f, "caller");
+    jcaller(s, o.caller);
+    jkv(&f, "calls", o.calls);
+    jkv(&f, "first_ms", o.first_ms);
+    jput(L'}');
+  }
+  jput(L']');
+  jraw(L"\n");
+
   jkey(&top, "layout");
   f = true;
   jput(L'{');
@@ -1493,17 +1527,42 @@ void print_snapshot(const dt::snap::ProbeSnapshot& s) {
   f = true;
   jput(L'{');
   jkv(&f, "bucket_ms", kBucketMs);
+  jkv(&f, "ring", kBuckets);
+  jkv(&f, "from", s.timeline_from);
   jkey(&f, "buckets");
   jput(L'[');
-  bool fl = true;
+  // Кольцо: у каждого поля ячейки свой номер корзины. Корзины ≥ from по возрастанию;
+  // значения накопительные с DtStart.
+  uint32_t last = 0;
+  bool any = false;
   for (uint32_t i = 0; i < kBuckets; ++i) {
-    const uint32_t* c = s.timeline[i];
-    if ((c[0] | c[1] | c[2] | c[3]) == 0) continue;
+    for (uint32_t k = 0; k < kTimelineFields; ++k) {
+      uint32_t bk = 0, n = 0;
+      if (tl_unpack(s.timeline[i][k], &bk, &n) && bk >= s.timeline_from && (!any || bk > last)) {
+        last = bk;
+        any = true;
+      }
+    }
+  }
+  bool fl = true;
+  for (uint32_t bk = s.timeline_from; any && bk <= last; ++bk) {
+    const uint64_t* c = s.timeline[bk & (kBuckets - 1)];
+    uint32_t v[kTimelineFields];
+    bool hit = false;
+    for (uint32_t k = 0; k < kTimelineFields; ++k) {
+      uint32_t cb = 0, n = 0;
+      v[k] = 0;
+      if (tl_unpack(c[k], &cb, &n) && cb == bk) {
+        v[k] = n;
+        hit = true;
+      }
+    }
+    if (!hit) continue;
     if (!fl) jraw(L",\n");
     fl = false;
     wchar_t b[96];
-    wsprintfW(b, L"[%lu,%lu,%lu,%lu,%lu]", static_cast<unsigned long>(i), static_cast<unsigned long>(c[0]),
-              static_cast<unsigned long>(c[1]), static_cast<unsigned long>(c[2]), static_cast<unsigned long>(c[3]));
+    wsprintfW(b, L"[%lu,%lu,%lu,%lu,%lu]", static_cast<unsigned long>(bk), static_cast<unsigned long>(v[0]),
+              static_cast<unsigned long>(v[1]), static_cast<unsigned long>(v[2]), static_cast<unsigned long>(v[3]));
     jraw(b);
   }
   jraw(L"]}}\n");

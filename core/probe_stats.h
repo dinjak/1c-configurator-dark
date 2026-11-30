@@ -81,24 +81,57 @@ uint64_t ticks_to_ms(uint64_t ticks, uint64_t freq);
 // Насыщение до 32 бит.
 uint32_t sat32(uint64_t v);
 
-// Шкала: корзины по kBucketMs от старта; за kBuckets — переполнение.
+// Шкала: кольцо kBuckets ячеек по kBucketMs от старта. Каждое поле ячейки — одно
+// 64-битное слово: старшие kTagBits — номер корзины + 1 (0 — пусто), младшие
+// kCountBits — счётчик с насыщением. Запись — CAS без блокировок; DtDump ничего не
+// обнуляет, а только сдвигает floor (корзину предыдущего дампа).
 class Timeline {
  public:
   static const uint32_t kBuckets = 4096;
   static const uint32_t kBucketMs = 250;
+  static const uint32_t kCountBits = 40;
+  static const uint32_t kTagBits = 24;
+  static const uint64_t kCountMax = (1ull << kCountBits) - 1;
+  static const uint32_t kMaxBucket = (1u << kTagBits) - 2;  // корзина ≥ kMaxBucket — kTooFar
   enum Field : uint32_t { kNewPtr = 0, kNewHash, kPatternCalls, kGlyphRuns, kFields };
-  // Ложь — ms за последней корзиной (вызывающий считает переполнение).
-  bool add(uint32_t ms, Field f) {
-    uint32_t b = ms / kBucketMs;
-    if (b >= kBuckets) return false;
-    c_[b][f].fetch_add(1, std::memory_order_relaxed);
-    return true;
-  }
-  uint32_t get(uint32_t bucket, uint32_t f) const { return c_[bucket][f].load(std::memory_order_relaxed); }
+  enum Result : uint32_t {
+    kAdded = 0,  // записано
+    kLate,       // записано, но корзина < floor (уже выдана дампом) — timeline_late
+    kStale,      // в ячейке более поздняя корзина — отброшено, timeline_overflow
+    kTooFar,     // номер корзины не помещается в kTagBits — отброшено, timeline_overflow
+  };
+  // *lost — вытеснена непустая корзина ≥ floor, ещё не выданная дампом целиком.
+  Result add(uint32_t bucket, Field f, uint32_t floor, bool* lost);
+  // Сырое слово ячейки (снимок).
+  uint64_t raw(uint32_t cell, uint32_t f) const { return c_[cell][f].load(std::memory_order_relaxed); }
+  // Только когда писателей нет (тесты).
+  void set_raw(uint32_t cell, uint32_t f, uint64_t w) { c_[cell][f].store(w, std::memory_order_relaxed); }
+  void clear();
 
  private:
-  std::atomic<uint32_t> c_[kBuckets][kFields];
+  std::atomic<uint64_t> c_[kBuckets][kFields];
 };
+
+// ---------------------------------------------------------------------------
+// Заливки (M3b): цвета set_source_rgb[a], pattern_create_rgb[a], add_color_stop_rgb[a].
+
+const uint16_t kNoPage = 0xFFFF;  // страница вызывающего не попала в таблицу
+
+// Ключ таблицы заливок: rgba | (страница + 1) << 32 | вид << 56. Никогда не 0.
+inline uint64_t fill_key(uint32_t rgba, uint16_t page, uint8_t kind) {
+  return static_cast<uint64_t>(rgba) | (static_cast<uint64_t>(static_cast<uint32_t>(page) + 1) << 32) |
+         (static_cast<uint64_t>(kind) << 56);
+}
+inline void fill_unpack(uint64_t key, uint32_t* rgba, uint16_t* page, uint8_t* kind) {
+  *rgba = static_cast<uint32_t>(key);
+  *page = static_cast<uint16_t>(((key >> 32) & 0xFFFFFFu) - 1);
+  *kind = static_cast<uint8_t>(key >> 56);
+}
+
+// Класс offset стопа градиента.
+enum OffsetClass : uint32_t { kOffset0 = 0, kOffset1, kOffsetMid, kOffsetBad, kOffsetClasses };
+// == 0 (и −0.0), == 1, внутри (0, 1), иначе (NaN, вне [0, 1]).
+uint32_t offset_class(double off);
 
 // ---------------------------------------------------------------------------
 // Бины

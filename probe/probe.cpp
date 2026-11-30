@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Диагностическая DLL (только чтение, SKIP-ONLY: ничего не меняет и всегда вызывает
-// исходную функцию). M3b: три хука cairo.dll через patch::Engine (EAT со стабами +
+// исходную функцию). M3b: восемь хуков cairo.dll через patch::Engine (EAT со стабами +
 // IAT, включая delay-load) — cairo_pattern_create_for_surface, cairo_show_glyphs,
-// cairo_set_source_rgba. Данные копятся в статических таблицах без блокировок;
-// DtDump копирует их в экспорт DtSnapshot, загрузчик читает снимок и печатает JSON.
+// cairo_set_source_rgba, cairo_set_source_rgb, cairo_pattern_create_rgb[a],
+// cairo_pattern_add_color_stop_rgb[a]. Данные копятся в статических таблицах без
+// блокировок; DtDump копирует их в экспорт DtSnapshot, загрузчик читает снимок и
+// печатает JSON. Указатели паттернов не сохраняются и наружу не выдаются.
 //
 // В хуке: нет выделения памяти, блокировок, файлов, GetModuleHandle*, flush; только
 // Interlocked/атомарные операции. DllMain и хуки g_lock не берут; своих потоков нет.
@@ -11,6 +13,7 @@
 #include <intrin.h>
 #include <string.h>
 
+#include "core/dtstart.h"
 #include "core/dup.h"
 #include "core/glyph_layout.h"
 #include "core/hash.h"
@@ -24,10 +27,8 @@ using namespace dt;
 
 namespace {
 
-// Коды DtStart; загрузчик (loader/loader.cpp) знает 0 и 1, остальные — «12 с числом».
-const DWORD kStartOk = 0;
-const DWORD kStartAlready = 1;  // в процессе уже активна тема или probe
-const DWORD kStartError = 2;
+// Коды DtStart: 0, 1, 2 и флаг kStartKeepLoaded — core/dtstart.h (их знает загрузчик);
+// остальные загрузчик печатает числом (код выхода 12, с флагом — 19).
 const DWORD kStartNoTarget = 3;  // не 1cv8.exe, нет cairo.dll или ни одного хука
 const DWORD kStartNoStubs = 4;   // стабы запрещены (ACG) — режима «только IAT» нет
 const DWORD kStartPatch = 5;     // ошибка патча (журнал полон и прочее)
@@ -42,6 +43,13 @@ static_assert(sizeof(patch::Stats) == (snap::kPatchStats - 1) * sizeof(uint32_t)
 static_assert(snap::kBuckets == probe::Timeline::kBuckets && snap::kBucketMs == probe::Timeline::kBucketMs &&
                   snap::kTimelineFields == probe::Timeline::kFields,
               "snapshot: timeline out of sync");
+static_assert(snap::kTlCountBits == probe::Timeline::kCountBits && snap::kTlTagBits == probe::Timeline::kTagBits &&
+                  snap::kTlCountBits + snap::kTlTagBits == 64,
+              "snapshot: timeline word out of sync");
+static_assert(snap::kStopOffset1 - snap::kStopOffset0 == probe::kOffset1 &&
+                  snap::kStopOffsetMid - snap::kStopOffset0 == probe::kOffsetMid &&
+                  snap::kStopOffsetBad - snap::kStopOffset0 == probe::kOffsetBad && probe::kOffsetClasses == 4,
+              "snapshot: stop offset counters out of sync");
 static_assert(snap::kDupBins == probe::DupHist::kBins && snap::kDtBins == probe::DupHist::kDtBins,
               "snapshot: dup out of sync");
 static_assert(snap::kFrameBins == probe::FrameStats::kBins + 1 && snap::kPauseBins == probe::FrameStats::kPauseBins &&
@@ -63,6 +71,11 @@ const uint32_t kMaxCheckGlyphs = 1024;
 typedef void*(__cdecl* PatternCreateFn)(void* surface);
 typedef void(__cdecl* ShowGlyphsFn)(void* cr, const void* glyphs, int num_glyphs);
 typedef void(__cdecl* SetRgbaFn)(void* cr, double r, double g, double b, double a);
+typedef void(__cdecl* SetRgbFn)(void* cr, double r, double g, double b);
+typedef void*(__cdecl* PatRgbFn)(double r, double g, double b);
+typedef void*(__cdecl* PatRgbaFn)(double r, double g, double b, double a);
+typedef void(__cdecl* StopRgbFn)(void* pattern, double offset, double r, double g, double b);
+typedef void(__cdecl* StopRgbaFn)(void* pattern, double offset, double r, double g, double b, double a);
 typedef int(__cdecl* IntOfPtrFn)(void* p);
 typedef unsigned char*(__cdecl* DataFn)(void* surface);
 typedef void*(__cdecl* PtrOfPtrFn)(void* p);
@@ -94,6 +107,11 @@ glyph::LayoutDesc g_layout = {0, 0, 0};
 PatternCreateFn g_orig_pattern = nullptr;
 ShowGlyphsFn g_orig_glyphs = nullptr;
 SetRgbaFn g_orig_rgba = nullptr;
+SetRgbFn g_orig_set_rgb = nullptr;
+PatRgbFn g_orig_pat_rgb = nullptr;
+PatRgbaFn g_orig_pat_rgba = nullptr;
+StopRgbFn g_orig_stop_rgb = nullptr;
+StopRgbaFn g_orig_stop_rgba = nullptr;
 
 IntOfPtrFn g_surface_get_type = nullptr;
 IntOfPtrFn g_image_get_format = nullptr;
@@ -115,7 +133,7 @@ uint32_t g_getters_missing = 0;
 
 const uint32_t kPages = 1024;
 const uint32_t kPtrs = 8192;
-const uint16_t kNoPage = 0xFFFF;
+const uint16_t kNoPage = probe::kNoPage;
 
 std::atomic<uint32_t> g_cnt[snap::kCounters];
 
@@ -137,7 +155,14 @@ std::atomic<uint32_t> g_color_first[snap::kColors];
 probe::KeyIndex<snap::kAlpha> g_alpha;
 std::atomic<uint32_t> g_alpha_calls[snap::kAlpha];
 
+// Заливки: ключ probe::fill_key (rgba, страница вызывающего, вид).
+probe::KeyIndex<snap::kFills> g_fills;
+std::atomic<uint32_t> g_fill_calls[snap::kFills];  // за эпоху
+std::atomic<uint32_t> g_fill_first[snap::kFills];
+
 probe::Timeline g_timeline;
+// Корзина предыдущего дампа: пишет DtDump, читают хуки (relaxed).
+std::atomic<uint32_t> g_tl_floor;
 probe::PairRing g_ring;
 probe::DupHist g_dup;
 probe::OwnerSlots g_frame_slots;
@@ -165,7 +190,19 @@ uint64_t qpc() {
 uint32_t ms_since_start(uint64_t q) { return probe::sat32(probe::ticks_to_ms(q - g_t0, g_freq)); }
 
 void timeline_add(uint32_t ms, probe::Timeline::Field f) {
-  if (!g_timeline.add(ms, f)) bump(snap::kTimelineOverflow);
+  bool lost = false;
+  switch (g_timeline.add(ms / probe::Timeline::kBucketMs, f, g_tl_floor.load(std::memory_order_relaxed), &lost)) {
+    case probe::Timeline::kLate:
+      bump(snap::kTimelineLate);
+      break;
+    case probe::Timeline::kStale:
+    case probe::Timeline::kTooFar:
+      bump(snap::kTimelineOverflow);
+      break;
+    default:
+      break;
+  }
+  if (lost) bump(snap::kTimelineLost);
 }
 
 uint16_t page_index(void* ret) {
@@ -341,8 +378,29 @@ void collect_glyphs(void* cr, const void* glyphs, int num, void* ret, uint64_t q
   g_dup.add(static_cast<uint32_t>(bin), probe::pair_flags(rec, prev), probe::ticks_to_us(dt, g_freq));
 }
 
-void collect_rgba(double r, double g, double b, double a, void* ret) {
+// Цвет заливки в таблицу fills (вид, вызывающий). _rgb — с альфой 1.0.
+void collect_fill(uint8_t kind, double r, double g, double b, double a, void* ret, uint64_t q) {
+  bool inexact = false;
+  uint32_t rgba = probe::rgba8(r, g, b, a, &inexact);
+  if (inexact) bump(snap::kFillInexact);
+  bool inserted = false;
+  uint32_t i = g_fills.insert(probe::fill_key(rgba, page_index(ret), kind), &inserted);
+  if (i == probe::kNone) {
+    bump(snap::kFillsFull);
+    return;
+  }
+  if (inserted) g_fill_first[i].store(ms_since_start(q), std::memory_order_relaxed);
+  g_fill_calls[i].fetch_add(1, std::memory_order_relaxed);
+}
+
+void collect_stop(uint8_t kind, double offset, double r, double g, double b, double a, void* ret, uint64_t q) {
+  bump(snap::kStopOffset0 + probe::offset_class(offset));
+  collect_fill(kind, r, g, b, a, ret, q);
+}
+
+void collect_rgba(double r, double g, double b, double a, void* ret, uint64_t q) {
   bump(snap::kRgbaCalls);
+  collect_fill(snap::kFillSetRgba, r, g, b, a, ret, q);  // любая альфа
   if (a >= 1.0) return;
   bump(snap::kRgbaAlphaLt1);  // NaN — тоже сюда
   if (a == 0.0) bump(snap::kRgbaAlphaZero);
@@ -415,13 +473,104 @@ __declspec(noinline) void __cdecl hook_set_source_rgba(void* cr, double r, doubl
   void* ret = _ReturnAddress();
   if (g_active) {
     uint64_t q_in = qpc();
-    collect_rgba(r, g, b, a, ret);
+    collect_rgba(r, g, b, a, ret, q_in);
     uint64_t q0 = qpc();
     g_orig_rgba(cr, r, g, b, a);
     uint64_t q1 = qpc();
     frame_step(q_in, q0, q1);
   } else {
     g_orig_rgba(cr, r, g, b, a);
+  }
+  g_inflight.leave(slot);
+}
+
+__declspec(noinline) void __cdecl hook_set_source_rgb(void* cr, double r, double g, double b) {
+  uint32_t slot = g_inflight.enter();
+  void* ret = _ReturnAddress();
+  if (g_active) {
+    uint64_t q_in = qpc();
+    bump(snap::kSetRgbCalls);
+    collect_fill(snap::kFillSetRgb, r, g, b, 1.0, ret, q_in);
+    uint64_t q0 = qpc();
+    g_orig_set_rgb(cr, r, g, b);
+    uint64_t q1 = qpc();
+    frame_step(q_in, q0, q1);
+  } else {
+    g_orig_set_rgb(cr, r, g, b);
+  }
+  g_inflight.leave(slot);
+}
+
+__declspec(noinline) void* __cdecl hook_pattern_create_rgb(double r, double g, double b) {
+  uint32_t slot = g_inflight.enter();
+  void* ret = _ReturnAddress();
+  void* p;
+  if (g_active) {
+    uint64_t q_in = qpc();
+    bump(snap::kPatRgbCalls);
+    collect_fill(snap::kFillPatRgb, r, g, b, 1.0, ret, q_in);
+    uint64_t q0 = qpc();
+    p = g_orig_pat_rgb(r, g, b);
+    uint64_t q1 = qpc();
+    frame_step(q_in, q0, q1);
+  } else {
+    p = g_orig_pat_rgb(r, g, b);
+  }
+  g_inflight.leave(slot);
+  return p;
+}
+
+__declspec(noinline) void* __cdecl hook_pattern_create_rgba(double r, double g, double b, double a) {
+  uint32_t slot = g_inflight.enter();
+  void* ret = _ReturnAddress();
+  void* p;
+  if (g_active) {
+    uint64_t q_in = qpc();
+    bump(snap::kPatRgbaCalls);
+    collect_fill(snap::kFillPatRgba, r, g, b, a, ret, q_in);
+    uint64_t q0 = qpc();
+    p = g_orig_pat_rgba(r, g, b, a);
+    uint64_t q1 = qpc();
+    frame_step(q_in, q0, q1);
+  } else {
+    p = g_orig_pat_rgba(r, g, b, a);
+  }
+  g_inflight.leave(slot);
+  return p;
+}
+
+__declspec(noinline) void __cdecl hook_pattern_add_color_stop_rgb(void* pattern, double offset, double r, double g,
+                                                                  double b) {
+  uint32_t slot = g_inflight.enter();
+  void* ret = _ReturnAddress();
+  if (g_active) {
+    uint64_t q_in = qpc();
+    bump(snap::kStopRgbCalls);
+    collect_stop(snap::kFillStopRgb, offset, r, g, b, 1.0, ret, q_in);
+    uint64_t q0 = qpc();
+    g_orig_stop_rgb(pattern, offset, r, g, b);
+    uint64_t q1 = qpc();
+    frame_step(q_in, q0, q1);
+  } else {
+    g_orig_stop_rgb(pattern, offset, r, g, b);
+  }
+  g_inflight.leave(slot);
+}
+
+__declspec(noinline) void __cdecl hook_pattern_add_color_stop_rgba(void* pattern, double offset, double r, double g,
+                                                                   double b, double a) {
+  uint32_t slot = g_inflight.enter();
+  void* ret = _ReturnAddress();
+  if (g_active) {
+    uint64_t q_in = qpc();
+    bump(snap::kStopRgbaCalls);
+    collect_stop(snap::kFillStopRgba, offset, r, g, b, a, ret, q_in);
+    uint64_t q0 = qpc();
+    g_orig_stop_rgba(pattern, offset, r, g, b, a);
+    uint64_t q1 = qpc();
+    frame_step(q_in, q0, q1);
+  } else {
+    g_orig_stop_rgba(pattern, offset, r, g, b, a);
   }
   g_inflight.leave(slot);
 }
@@ -475,10 +624,16 @@ void close_guard() {
 }
 
 // Откат после неудачного DtStart: хуки не активны, но поток мог войти в хук и
-// вызвать исходную функцию — ждём его, прежде чем загрузчик выгрузит DLL.
+// вызвать исходную функцию — ждём его, прежде чем загрузчик выгрузит DLL. Не
+// дождались — DLL выгружать нельзя: ссылка на cairo и защита остаются, код с флагом
+// kStartKeepLoaded (загрузчик — 19 без FreeLibrary; восстановление — probe-unload).
 DWORD abort_start(DWORD code) {
   g_engine.unpatch();
-  if (g_inflight.wait_idle(3000)) Sleep(100);
+  if (!g_inflight.wait_idle(3000)) {
+    InterlockedExchange(&g_active, 0);
+    return kStartKeepLoaded | code;
+  }
+  Sleep(100);  // поток мог пройти стаб, но ещё не войти в счётчик
   if (g_cairo_pin != nullptr) {
     FreeLibrary(g_cairo_pin);
     g_cairo_pin = nullptr;
@@ -540,6 +695,11 @@ DWORD start_locked() {
       {reinterpret_cast<void*>(&hook_pattern_create_for_surface), reinterpret_cast<void**>(&g_orig_pattern)},
       {reinterpret_cast<void*>(&hook_show_glyphs), reinterpret_cast<void**>(&g_orig_glyphs)},
       {reinterpret_cast<void*>(&hook_set_source_rgba), reinterpret_cast<void**>(&g_orig_rgba)},
+      {reinterpret_cast<void*>(&hook_set_source_rgb), reinterpret_cast<void**>(&g_orig_set_rgb)},
+      {reinterpret_cast<void*>(&hook_pattern_create_rgb), reinterpret_cast<void**>(&g_orig_pat_rgb)},
+      {reinterpret_cast<void*>(&hook_pattern_create_rgba), reinterpret_cast<void**>(&g_orig_pat_rgba)},
+      {reinterpret_cast<void*>(&hook_pattern_add_color_stop_rgb), reinterpret_cast<void**>(&g_orig_stop_rgb)},
+      {reinterpret_cast<void*>(&hook_pattern_add_color_stop_rgba), reinterpret_cast<void**>(&g_orig_stop_rgba)},
   };
   uint32_t installed = 0;
   for (uint32_t k = 0; k < snap::kHooks; ++k) {
@@ -567,6 +727,7 @@ DWORD start_locked() {
   g_t0 = qpc();
   g_epoch = 0;
   g_prev_ms = 0;
+  g_tl_floor.store(0, std::memory_order_relaxed);
   InterlockedExchange(&g_active, 1);
   return kStartOk;
 }
@@ -660,6 +821,20 @@ void dump_locked() {
     o.caller = caller_of(static_cast<uint32_t>(key >> 32) - 1);
     o.calls = g_alpha_calls[i].exchange(0, std::memory_order_relaxed);
   }
+  for (uint32_t i = 0; i < snap::kFills; ++i) {
+    uint64_t key = g_fills.key_at(i);
+    if (key == 0) continue;
+    uint32_t rgba = 0;
+    uint16_t page = kNoPage;
+    uint8_t kind = 0;
+    probe::fill_unpack(key, &rgba, &page, &kind);
+    snap::SnapFill& o = s.fills[s.nfills++];
+    o.rgba = rgba;
+    o.kind = kind;
+    o.caller = caller_of(page);
+    o.first_ms = g_fill_first[i].load(std::memory_order_relaxed);
+    o.calls = g_fill_calls[i].exchange(0, std::memory_order_relaxed);
+  }
 
   g_dup.take(s.dup_bins, s.dup_dt);
   probe::FrameStats::Copy fc;
@@ -672,9 +847,12 @@ void dump_locked() {
   s.frame_overhead_ticks = fc.overhead_ticks;
   s.frame_orig_ticks = fc.orig_ticks;
 
+  // Шкала: сырые слова без обнуления; floor — корзина этого дампа для следующего.
   for (uint32_t b = 0; b < snap::kBuckets; ++b) {
-    for (uint32_t f = 0; f < snap::kTimelineFields; ++f) s.timeline[b][f] = g_timeline.get(b, f);
+    for (uint32_t f = 0; f < snap::kTimelineFields; ++f) s.timeline[b][f] = g_timeline.raw(b, f);
   }
+  s.timeline_from = g_tl_floor.load(std::memory_order_relaxed);
+  g_tl_floor.store(ms_since_start(now) / probe::Timeline::kBucketMs, std::memory_order_relaxed);
 
   for (uint32_t k = 0; k < snap::kHooks; ++k) {
     s.hook_state[k] = g_hook_state[k];
@@ -733,6 +911,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 
 // 0 — хуки стоят; 1 — тема или probe уже активны; 2 — общая ошибка; 3 — не 1cv8.exe,
 // нет cairo.dll или ни одного хука; 4 — стабы запрещены; 5 — ошибка патча.
+// 0x100 | причина (0x103, 0x104, 0x105) — откат не дождался потока в хуке: DLL не
+// выгружать, ссылка на cairo и защита остаются до DtStop.
 extern "C" DWORD WINAPI DtStart(LPVOID) {
   EnterCriticalSection(&g_lock);
   DWORD rc = g_guard != nullptr ? kStartAlready : start_locked();

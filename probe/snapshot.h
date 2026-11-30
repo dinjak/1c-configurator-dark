@@ -11,16 +11,29 @@ namespace dt {
 namespace snap {
 
 const uint32_t kMagic = 0x53504443;  // "CDPS"
-const uint32_t kVersion = 1;
+const uint32_t kVersion = 2;
 
 const uint32_t kSurfaces = 2048;
 const uint32_t kColors = 512;
 const uint32_t kAlpha = 256;
+const uint32_t kFills = 1024;
 const uint32_t kNames = 64;
 const uint32_t kNameLen = 64;
-const uint32_t kBuckets = 4096;
+const uint32_t kBuckets = 4096;  // кольцо
 const uint32_t kBucketMs = 250;
 const uint32_t kTimelineFields = 4;  // new_ptr, new_hash, pattern_calls, glyph_runs
+// Слово шкалы: (номер корзины + 1) << kTlCountBits | счётчик; 0 — пусто.
+const uint32_t kTlCountBits = 40;
+const uint32_t kTlTagBits = 24;
+
+// Ложь — ячейка пуста. Счётчик насыщается до 32 бит.
+inline bool tl_unpack(uint64_t w, uint32_t* bucket, uint32_t* count) {
+  const uint64_t tag = w >> kTlCountBits;
+  const uint64_t c = w & ((1ull << kTlCountBits) - 1);
+  *bucket = tag == 0 ? 0 : static_cast<uint32_t>(tag - 1);
+  *count = c > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(c);
+  return tag != 0;
+}
 const uint32_t kDupBins = 15 * 15 * 8;
 const uint32_t kDtBins = 16;
 const uint32_t kFrameBins = 257;  // 256 по 250 мкс + переполнение
@@ -33,11 +46,41 @@ const uint8_t kCallerOther = 253;     // таблица имён полна
 const uint8_t kCallerUnloaded = 254;  // по адресу нет модуля (выгружен или не образ)
 const uint8_t kCallerUnknown = 255;   // таблица страниц вызывающих полна
 
-enum Hook : uint32_t { kHookPattern = 0, kHookGlyphs, kHookRgba, kHooks };
+enum Hook : uint32_t {
+  kHookPattern = 0,
+  kHookGlyphs,
+  kHookRgba,
+  kHookSetRgb,
+  kHookPatRgb,
+  kHookPatRgba,
+  kHookStopRgb,
+  kHookStopRgba,
+  kHooks
+};
 static const char* const kHookNames[kHooks] = {
     "cairo_pattern_create_for_surface",
     "cairo_show_glyphs",
     "cairo_set_source_rgba",
+    "cairo_set_source_rgb",
+    "cairo_pattern_create_rgb",
+    "cairo_pattern_create_rgba",
+    "cairo_pattern_add_color_stop_rgb",
+    "cairo_pattern_add_color_stop_rgba",
+};
+
+// Вид записи в таблице заливок (fills).
+enum FillKind : uint8_t {
+  kFillSetRgb = 0,
+  kFillPatRgb,
+  kFillPatRgba,
+  kFillStopRgb,
+  kFillStopRgba,
+  kFillSetRgba,  // любая альфа
+  kFillKinds
+};
+static const char* const kFillKindNames[kFillKinds] = {
+    "set_source_rgb", "pattern_create_rgb", "pattern_create_rgba",
+    "color_stop_rgb", "color_stop_rgba",    "set_source_rgba",
 };
 
 enum HookState : uint8_t { kHookOff = 0, kHookOk, kHookAbsent, kHookFailed };
@@ -106,6 +149,17 @@ enum Counter : uint32_t {
   kDupPairs,
   kDupFar,
   kDupTorn,
+  kSetRgbCalls,
+  kPatRgbCalls,
+  kPatRgbaCalls,
+  kStopRgbCalls,
+  kStopRgbaCalls,
+  kFillInexact,
+  kStopOffset0,  // порядок — как probe::OffsetClass
+  kStopOffset1,
+  kStopOffsetMid,
+  kStopOffsetBad,
+  kTimelineLate,  // запись в корзину, уже выданную дампом
   kEpochCounters,
   // переполнения (не сбрасываются)
   kSurfFull = kEpochCounters,
@@ -116,6 +170,8 @@ enum Counter : uint32_t {
   kTimelineOverflow,
   kFrameSlotBusy,
   kNamesFull,  // заполняет DtDump: страниц, отнесённых к "other"
+  kFillsFull,
+  kTimelineLost,  // вытеснена корзина, ещё не выданная дампом
   kOverflowEnd,
   // раскладка глифа (не сбрасывается)
   kLayoutRuns = kOverflowEnd,
@@ -132,8 +188,10 @@ static const char* const kCounterNames[kCounters] = {
     "surf_bad_stride", "surf_hashed", "new_ptr", "new_hash", "glyph_calls", "glyph_empty", "glyphs",
     "source_nonsolid", "color_inexact", "color_error", "rgba_calls", "rgba_alpha_lt1", "rgba_alpha_zero",
     "dup_runs", "dup_pairs", "dup_far", "dup_torn",
+    "set_rgb_calls", "pat_rgb_calls", "pat_rgba_calls", "stop_rgb_calls", "stop_rgba_calls", "fill_inexact",
+    "stop_offset0", "stop_offset1", "stop_offset_mid", "stop_offset_bad", "timeline_late",
     "surf_full", "ptr_full", "colors_full", "alpha_full", "pages_full", "timeline_overflow", "frame_slot_busy",
-    "names_full",
+    "names_full", "fills_full", "timeline_lost",
     "runs", "s24_plausible", "s24_implausible", "s20_plausible", "s20_implausible", "decisive24", "decisive20",
 };
 
@@ -167,6 +225,17 @@ struct SnapAlpha {
   uint8_t reserved[3];
 };
 
+// Заливка: цвет, вид и вызывающий. Указатели паттернов не сохраняются.
+struct SnapFill {
+  uint32_t rgba;  // 0xRRGGBBAA; у *_rgb альфа 0xFF
+  uint32_t calls;  // за эпоху
+  uint32_t first_ms;
+  uint8_t caller;
+  uint8_t kind;  // FillKind
+  uint8_t reserved[2];
+};
+static_assert(sizeof(SnapFill) == 16, "snapshot: SnapFill layout");
+
 struct ProbeSnapshot {
   uint32_t magic;
   uint32_t version;
@@ -194,9 +263,11 @@ struct ProbeSnapshot {
   uint32_t ncolors;
   uint32_t nalpha;
   uint32_t nnames;
+  uint32_t nfills;
   SnapSurface surfaces[kSurfaces];
   SnapColor colors[kColors];
   SnapAlpha alpha[kAlpha];
+  SnapFill fills[kFills];
   uint16_t names[kNames][kNameLen];  // basename модуля, UTF-16, с нулём
 
   uint32_t dup_bins[kDupBins];  // [(dy+7)*15 + (dx+7)] * 8 + флаги (поток 1, поверхность 2, цвет 4)
@@ -210,7 +281,10 @@ struct ProbeSnapshot {
   uint64_t frame_overhead_ticks;
   uint64_t frame_orig_ticks;
 
-  uint32_t timeline[kBuckets][kTimelineFields];
+  // Кольцо шкалы — сырые слова (tl_unpack), накопительные с DtStart. Корзины <
+  // timeline_from уже выдавались предыдущими дампами.
+  uint32_t timeline_from;
+  uint64_t timeline[kBuckets][kTimelineFields];
 };
 
 }  // namespace snap
