@@ -56,10 +56,11 @@ uint32_t lcg(uint32_t* s) {
 
 bool init_ok(Engine* e, const Palette& p, Diag* d) { return e->init(p, d); }
 
-// Схема владельца (requirements.md): категория -> цвет. Операторы, комментарии и
-// препроцессор осветлены решением 2026-11-22 до контраста >= 4,5 к #202028;
-// текущий, выбранный идентификатор и границы блока — фоны, они в kOwnerFill.
-const uint32_t kOwnerText[] = {0xDC8500, 0xF8F8E8, 0xF05454, 0x4B90C7, 0xE86020};
+// Схема владельца (requirements.md): категория -> цвет. С 2026-11-30 «ровно как в
+// схеме»: операторы, комментарии и препроцессор без осветления (контраст к #202028
+// ниже 4,5 — принято владельцем); текущий, выбранный идентификатор и границы блока —
+// фоны, они в kOwnerFill.
+const uint32_t kOwnerText[] = {0xDC8500, 0xF8F8E8, 0xC82626, 0x4585B8, 0xBA3E00};
 const uint32_t kOwnerFill[] = {0x202028, 0xA01E64, 0x525278, 0x8465C5, 0xB4B4B4, 0x4133A3};
 
 }  // namespace
@@ -259,16 +260,16 @@ TEST(color_owner_scheme_reapply) {
   }
   // Повторно (схема уже применена) — то же самое.
   for (uint32_t c : kOwnerText) CHECK_EQ(g_eng.map(kText, kEditor, g_eng.map(kText, kEditor, c)), c);
-  // Прежние цели владельца (ручная схема) и умолчание 1С для препроцессора
-  // переходят в осветлённые.
-  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xC82626).rgb, 0xF05454u);
-  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xBA3E00).rgb, 0xE86020u);
-  CHECK_EQ(g_eng.resolve(kText, kEditor, 0x963200).rgb, 0xE86020u);
-  CHECK_EQ(g_eng.resolve(kText, kEditor, 0x008000).rgb, 0x4B90C7u);
-  // Цели первого осветления (2026-11-22) переходят в текущие.
-  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xE04848).rgb, 0xF05454u);
-  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xD95A1A).rgb, 0xE86020u);
-  CHECK_EQ(g_eng.resolve(kText, kEditor, 0x4585B8).rgb, 0x4B90C7u);
+  // Умолчания 1С переходят ровно в цели схемы (решение владельца 2026-11-30).
+  CHECK_EQ(g_eng.resolve(kText, kEditor, 0x963200).rgb, 0xBA3E00u);
+  CHECK_EQ(g_eng.resolve(kText, kEditor, 0x008000).rgb, 0x4585B8u);
+  // Цели первого осветления (2026-11-22) — в цели схемы; цели второго
+  // (#F05454, #4B90C7, #E86020) остались неподвижными точками.
+  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xE04848).rgb, 0xC82626u);
+  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xD95A1A).rgb, 0xBA3E00u);
+  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xF05454).rgb, 0xF05454u);
+  CHECK_EQ(g_eng.resolve(kText, kEditor, 0x4B90C7).rgb, 0x4B90C7u);
+  CHECK_EQ(g_eng.resolve(kText, kEditor, 0xE86020).rgb, 0xE86020u);
 
   // Без неподвижных точек одно правило испортило бы часть схемы: у операторов,
   // комментариев и препроцессора контраст к #202028 ниже min_contrast палитры;
@@ -281,9 +282,9 @@ TEST(color_owner_scheme_reapply) {
   CHECK_EQ(g_eng2.resolve(kText, kEditor, 0xDC8500).rgb, 0xDC8500u);
   CHECK_EQ(g_eng2.resolve(kText, kEditor, 0xF8F8E8).rgb, 0xF8F8E8u);
   CHECK_EQ(g_eng2.resolve(kText, kEditor, 0xB4B4B4).rgb, 0xB4B4B4u);
-  CHECK(g_eng2.resolve(kText, kEditor, 0xF05454).rgb != 0xF05454u);
-  CHECK(g_eng2.resolve(kText, kEditor, 0x4B90C7).rgb != 0x4B90C7u);
-  CHECK(g_eng2.resolve(kText, kEditor, 0xE86020).rgb != 0xE86020u);
+  CHECK(g_eng2.resolve(kText, kEditor, 0xC82626).rgb != 0xC82626u);
+  CHECK(g_eng2.resolve(kText, kEditor, 0x4585B8).rgb != 0x4585B8u);
+  CHECK(g_eng2.resolve(kText, kEditor, 0xBA3E00).rgb != 0xBA3E00u);
   CHECK(g_eng2.resolve(kText, kEditor, 0x8465C5).rgb != 0x8465C5u);
   CHECK(g_eng2.resolve(kText, kEditor, 0x4133A3).rgb != 0x4133A3u);
   CHECK_EQ(g_eng2.resolve(kFill, kEditor, 0x202028).rgb, 0x202028u);

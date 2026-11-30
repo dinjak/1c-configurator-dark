@@ -7,6 +7,7 @@
 // Local\cfgdark-op-<pid>. DLL — только соседний с загрузчиком файл с фиксированным именем;
 // параметра --dll нет. Коды выхода — таблица docs/architecture.md, «Загрузчик».
 // probe-dump вызывает DtDump probe и печатает снимок DtSnapshot как JSON в stdout.
+// theme-stats читает экспорт темы DtThemeStats ReadProcessMemory, без удалённого потока.
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdarg.h>
@@ -14,6 +15,7 @@
 
 #include "core/dtstart.h"
 #include "probe/snapshot.h"
+#include "theme/stats.h"
 
 namespace {
 
@@ -33,7 +35,7 @@ enum : int {
   kStillLoaded = 15,
   kForeign = 16,
   kBusy = 17,
-  kDumpFailed = 18,
+  kDumpFailed = 18,  // probe-dump / theme-stats: данные не получены или не прошли проверку
   kStartKept = 19,  // DtStart не завершён, модуль оставлен в процессе
 };
 
@@ -142,6 +144,7 @@ const wchar_t kUsageText[] =
     L"  probe-load    загрузить диагностическую DLL\n"
     L"  probe-dump    снять данные probe: JSON в stdout, счётчики эпохи обнуляются\n"
     L"  probe-unload  выгрузить probe\n"
+    L"  theme-stats   счётчики темы: JSON в stdout, только чтение памяти\n"
     L"  --pid N       выбрать процесс; все проверки цели остаются\n"
     L"\n"
     L"Цель — 1cv8.exe с видимым окном «Конфигуратор». Перед загрузкой загрузчик\n"
@@ -150,7 +153,8 @@ const wchar_t kUsageText[] =
     L"5 окно не простояло 25 с, 6 битность, 7 DLL, 10 уже загружено, 11 WinAPI,\n"
     L"12 DtStart вернул ошибку (DLL выгружена), 13 не загружено, 14 DtStop, 15 модуль остался,\n"
     L"16 чужой модуль, 17 над pid уже идёт операция другого загрузчика,\n"
-    L"18 probe-dump: DtDump не завершился за 5 с, вернул ошибку или снимок не прошёл проверку,\n"
+    L"18 probe-dump: DtDump не завершился за 5 с, вернул ошибку или снимок не прошёл проверку;\n"
+    L"   theme-stats: счётчики темы не прошли проверку,\n"
     L"19 DtStart не завершён, модуль оставлен в процессе (выгрузка — unload / probe-unload).\n";
 
 int usage() {
@@ -430,10 +434,10 @@ int observe(const Target& t) {
   return kOk;
 }
 
-// Повторно после OpenProcess на запись: тот же образ и то же время создания.
-int open_for_write(const Target& t, HANDLE* out) {
+// Повторно после OpenProcess: тот же образ и то же время создания.
+int open_checked(const Target& t, DWORD access, HANDLE* out) {
   *out = nullptr;
-  HANDLE h = OpenProcess(kWriteAccess, FALSE, t.pid);
+  HANDLE h = OpenProcess(access, FALSE, t.pid);
   if (h == nullptr) return fail(kWinApi, L"OpenProcess pid %lu: ошибка %lu", t.pid, GetLastError());
   FILETIME created, exit_time, kernel_time, user_time;
   if (!image_is_1cv8(h) || !GetProcessTimes(h, &created, &exit_time, &kernel_time, &user_time) ||
@@ -443,6 +447,13 @@ int open_for_write(const Target& t, HANDLE* out) {
   }
   *out = h;
   return kOk;
+}
+
+int open_for_write(const Target& t, HANDLE* out) { return open_checked(t, kWriteAccess, out); }
+
+// theme-stats: только чтение памяти, без прав на запись и удалённый поток.
+int open_for_read(const Target& t, HANDLE* out) {
+  return open_checked(t, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -532,6 +543,7 @@ enum DllStatus {
   kDllBad,
   kDllNoExport,
   kDllNoProbeExport,
+  kDllNoThemeExport,
 };
 
 const wchar_t* dll_status_text(DllStatus s) {
@@ -547,6 +559,7 @@ const wchar_t* dll_status_text(DllStatus s) {
     case kDllBad: return L"файл не PE-DLL или повреждён";
     case kDllNoExport: return L"нет экспортов DtStart/DtStop";
     case kDllNoProbeExport: return L"нет экспортов probe DtDump/DtSnapshot";
+    case kDllNoThemeExport: return L"нет экспорта темы DtThemeStats";
   }
   return L"?";
 }
@@ -558,6 +571,7 @@ struct DllImage {
   DWORD rva_stop;
   DWORD rva_dump;      // только probe
   DWORD rva_snapshot;  // только probe: DtSnapshot (DATA)
+  DWORD rva_stats;     // только тема: DtThemeStats (DATA)
   DWORD time_stamp;
   DWORD size_of_image;
 };
@@ -600,7 +614,7 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
   const DWORD* names = reinterpret_cast<const DWORD*>(v.data + off_name);
   const WORD* ords = reinterpret_cast<const WORD*>(v.data + off_ord);
 
-  DWORD rva_start = 0, rva_stop = 0, rva_dump = 0, rva_snapshot = 0;
+  DWORD rva_start = 0, rva_stop = 0, rva_dump = 0, rva_snapshot = 0, rva_stats = 0;
   for (DWORD i = 0; i < nname; ++i) {
     DWORD name_off = 0;
     if (!rva_to_off(v, s, names[i], 1, &name_off, nullptr)) return kDllBad;
@@ -615,6 +629,9 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
     } else if (kind == kProbe && ascii_eq(v, name_off, "DtSnapshot")) {
       slot = &rva_snapshot;
       data = true;
+    } else if (kind == kTheme && ascii_eq(v, name_off, "DtThemeStats")) {
+      slot = &rva_stats;
+      data = true;
     } else {
       continue;
     }
@@ -623,9 +640,10 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
     if (fr == 0 || fr >= oh.SizeOfImage) return kDllBad;
     if (fr >= ed.VirtualAddress && fr - ed.VirtualAddress < ed.Size) return kDllBad;  // форвардер
     if (data) {
-      // Снимок: целиком в образе, в неисполняемой секции с записью.
+      // Снимок probe или счётчики темы: целиком в образе, в неисполняемой секции с записью.
       DWORD chars = 0;
-      const DWORD need = static_cast<DWORD>(sizeof(dt::snap::ProbeSnapshot));
+      const DWORD need = static_cast<DWORD>(kind == kProbe ? sizeof(dt::snap::ProbeSnapshot)
+                                                           : sizeof(dt::tstat::ThemeStats));
       if (need > oh.SizeOfImage - fr || !rva_section(s, fr, need, &chars) || (chars & IMAGE_SCN_MEM_EXECUTE) ||
           !(chars & IMAGE_SCN_MEM_WRITE)) {
         return kDllBad;
@@ -638,10 +656,12 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
   }
   if (rva_start == 0 || rva_stop == 0) return kDllNoExport;
   if (kind == kProbe && (rva_dump == 0 || rva_snapshot == 0)) return kDllNoProbeExport;
+  if (kind == kTheme && rva_stats == 0) return kDllNoThemeExport;
   out->rva_start = rva_start;
   out->rva_stop = rva_stop;
   out->rva_dump = rva_dump;
   out->rva_snapshot = rva_snapshot;
+  out->rva_stats = rva_stats;
   out->time_stamp = fh.TimeDateStamp;
   out->size_of_image = oh.SizeOfImage;
   return kDllOk;
@@ -1024,6 +1044,25 @@ int redraw(DWORD pid) {
 }
 
 // ---------------------------------------------------------------------------
+// Счётчики темы (DtThemeStats): определения — после вывода JSON, ниже.
+
+bool read_theme_stats(HANDLE proc, BYTE* base, const DllImage& dll, dt::tstat::ThemeStats* s);
+void print_theme_start_failed(const dt::tstat::ThemeStats& s);
+void print_theme_started(const dt::tstat::ThemeStats& s);
+void print_theme_stats(const dt::tstat::ThemeStats& s);
+
+// Диагностика неудачного DtStart темы — до free_module, пока модуль в процессе.
+void report_theme_start(HANDLE proc, Kind kind, const DllImage& dll, BYTE* base) {
+  if (kind != kTheme) return;
+  dt::tstat::ThemeStats s;
+  if (read_theme_stats(proc, base, dll, &s)) {
+    print_theme_start_failed(s);
+  } else {
+    warn(L"диагностика темы не прочитана (DtThemeStats не заполнен или не прошёл проверку)\n");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Загрузка
 
 int start_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll) {
@@ -1073,16 +1112,27 @@ int start_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll) {
   }
   if (dt::start_keep_loaded(code)) {
     // Поток не вышел из хука: FreeLibrary нельзя, DtStop дождётся его при выгрузке.
+    report_theme_start(proc, kind, dll, base);
     return fail(kStartKept,
                 L"DtStart в pid %lu не завершён (причина %lu, код 0x%lx): поток не вышел из хука, модуль "
                 L"оставлен в процессе; выгрузка — %s",
                 t.pid, dt::start_reason(code), code, unload_cmd);
   }
   if (code != 0) {
+    // Тема: коды 3–7 печатаются числом; диагностика из DtThemeStats — до выгрузки.
+    if (code != kDtStartAlready) report_theme_start(proc, kind, dll, base);
     int fr = free_module(proc, t.pid, kind, dll, base);
     if (code == kDtStartAlready) return fail(kAlready, L"DtStart: в pid %lu уже активна тема или probe", t.pid);
     return fail(kStartFailed, L"DtStart в pid %lu вернул %lu; DLL %s", t.pid, code,
                 fr == kOk ? L"выгружена" : L"выгружена не полностью");
+  }
+  if (kind == kTheme) {
+    dt::tstat::ThemeStats s;
+    if (read_theme_stats(proc, base, dll, &s)) {
+      print_theme_started(s);
+    } else {
+      warn(L"предупреждение: счётчики темы не прочитаны (DtThemeStats не прошёл проверку)\n");
+    }
   }
   int n = redraw(t.pid);
   say(L"%s загружена в pid %lu, перерисовано окон: %d\n", kKindText[kind], t.pid, n);
@@ -1138,6 +1188,15 @@ int stop_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll, BYTE* 
   }
   if (r == kCallError) return fail(kWinApi, L"поток DtStop в pid %lu: ошибка %lu", t.pid, err);
   if (code != 0) return fail(kStopFailed, L"DtStop в pid %lu вернул %lu; FreeLibrary не вызывался", t.pid, code);
+  if (kind == kTheme) {
+    // Итоговые счётчики и откат — после DtStop, до FreeLibrary: JSON как у theme-stats.
+    dt::tstat::ThemeStats s;
+    if (read_theme_stats(proc, base, dll, &s)) {
+      print_theme_stats(s);
+    } else {
+      warn(L"предупреждение: счётчики темы не прочитаны (DtThemeStats не прошёл проверку)\n");
+    }
+  }
   int rc = free_module(proc, t.pid, kind, dll, base);
   if (rc != kOk) return rc;
   int n = redraw(t.pid);
@@ -1648,6 +1707,220 @@ int cmd_dump(DWORD want) {
 }
 
 // ---------------------------------------------------------------------------
+// Счётчики темы: ReadProcessMemory(DtThemeStats) по RVA из файла → проверка → вывод.
+// Только числа и имена кодов; адресов, путей, текста и цветов 1С в структуре нет.
+
+bool read_theme_stats(HANDLE proc, BYTE* base, const DllImage& dll, dt::tstat::ThemeStats* s) {
+  using namespace dt::tstat;
+  ZeroMemory(s, sizeof(*s));
+  if (dll.rva_stats == 0) return false;
+  SIZE_T got = 0;
+  if (!ReadProcessMemory(proc, base + dll.rva_stats, s, sizeof(*s), &got) || got != sizeof(*s)) return false;
+  if (s->magic != kMagic || s->version != kVersion || s->size != sizeof(ThemeStats) || s->machine != kMachine) {
+    return false;
+  }
+  s->where[sizeof(s->where) - 1] = 0;
+  return true;
+}
+
+const char* name_at(const char* const* names, uint32_t count, uint32_t v) { return v < count ? names[v] : "unknown"; }
+
+const uint32_t kPatchJournalFull = 8;  // индекс journal_full в dt::snap::kPatchStatNames
+const uint32_t kPatchJournal = 10;     // индекс journal
+static_assert(dt::tstat::kPatchStats == dt::snap::kPatchStats, "tstat: patch stats out of sync");
+
+// load при коде ≠ 0: одна строка в stderr. where — путь в palette.json из нашего разборщика;
+// выводятся только печатные ASCII.
+void print_theme_start_failed(const dt::tstat::ThemeStats& s) {
+  using namespace dt::tstat;
+  wchar_t where[sizeof(s.where)];
+  uint32_t i = 0;
+  for (; i + 1 < sizeof(s.where) && s.where[i]; ++i) {
+    char c = s.where[i];
+    where[i] = (c >= 0x20 && c < 0x7F) ? static_cast<wchar_t>(c) : L'_';
+  }
+  where[i] = 0;
+  warn(L"диагностика темы: DtStart %lu; палитра: этап %hs, статус %hs, Win32 %lu, json %lu @%lu, место «%s», "
+       L"%lu байт\n",
+       static_cast<unsigned long>(s.start_code), name_at(kPaletteStageNames, kPalStages, s.palette_stage),
+       name_at(kPaletteStatusNames, kPaletteStatuses, s.palette_status), static_cast<unsigned long>(s.palette_win32),
+       static_cast<unsigned long>(s.json_error), static_cast<unsigned long>(s.json_offset), where,
+       static_cast<unsigned long>(s.palette_bytes));
+  warn(L"  хуки:");
+  for (uint32_t k = 0; k < kHooks; ++k) {
+    warn(L" %hs=%hs/%hs", kHookNames[k], name_at(kHookStateNames, 4, s.hook_state[k]),
+         name_at(dt::snap::kPatchStatusNames, dt::snap::kPatchStatusCount, s.hook_patch[k]));
+  }
+  warn(L"\n  нет геттеров:");
+  bool none = true;
+  for (uint32_t k = 0; k < kGetters; ++k) {
+    if (!(s.getters_missing & (1u << k))) continue;
+    warn(L" %hs", kGetterNames[k]);
+    none = false;
+  }
+  warn(L"%s; grphcs.dll: %s; журнал %lu, journal_full %lu\n", none ? L" —" : L"", s.grphcs ? L"есть" : L"нет",
+       static_cast<unsigned long>(s.patch[kPatchJournal]), static_cast<unsigned long>(s.patch[kPatchJournalFull]));
+}
+
+// load при успехе: одна строка в stdout.
+void print_theme_started(const dt::tstat::ThemeStats& s) {
+  using namespace dt::tstat;
+  say(L"тема: хуки");
+  for (uint32_t k = 0; k < kHooks; ++k) {
+    say(L" %hs=%hs", kHookNames[k], name_at(kHookStateNames, 4, s.hook_state[k]));
+  }
+  say(L"; журнал %lu, journal_full %lu; grphcs.dll: %s; DtStart %lu мс\n",
+      static_cast<unsigned long>(s.patch[kPatchJournal]), static_cast<unsigned long>(s.patch[kPatchJournalFull]),
+      s.grphcs ? L"есть" : L"нет", static_cast<unsigned long>(s.start_ms));
+}
+
+// theme-stats и unload: JSON в stdout, только числа и имена кодов.
+void print_theme_stats(const dt::tstat::ThemeStats& s) {
+  using namespace dt::tstat;
+  bool top = true;
+  jput(L'{');
+  jkv(&top, "schema", s.version);
+  jkey(&top, "arch");
+  jput(L'"');
+  jraw(kArch);
+  jput(L'"');
+  jkv(&top, "active", s.active);
+  jkv(&top, "start_code", s.start_code);
+  jkv(&top, "start_ms", s.start_ms);
+  ULONGLONG now = GetTickCount64();
+  jkv(&top, "uptime_ms", now >= s.start_tick ? now - s.start_tick : 0);
+  jkv(&top, "qpc_freq", s.qpc_freq);
+  jkv(&top, "grphcs", s.grphcs);
+  jraw(L"\n");
+
+  jkey(&top, "palette");
+  bool f = true;
+  jput(L'{');
+  jkey(&f, "stage");
+  jstr(name_at(kPaletteStageNames, kPalStages, s.palette_stage));
+  jkey(&f, "status");
+  jstr(name_at(kPaletteStatusNames, kPaletteStatuses, s.palette_status));
+  jkv(&f, "win32", s.palette_win32);
+  jkv(&f, "json_error", s.json_error);
+  jkv(&f, "json_offset", s.json_offset);
+  jkv(&f, "bytes", s.palette_bytes);
+  jput(L'}');
+  jraw(L"\n");
+
+  jkey(&top, "hooks");
+  f = true;
+  jput(L'{');
+  for (uint32_t k = 0; k < kHooks; ++k) {
+    const HookCounters& h = s.hooks[k];
+    jkey(&f, kHookNames[k]);
+    bool g = true;
+    jput(L'{');
+    jkey(&g, "state");
+    jstr(name_at(kHookStateNames, 4, s.hook_state[k]));
+    jkey(&g, "patch");
+    jstr(name_at(dt::snap::kPatchStatusNames, dt::snap::kPatchStatusCount, s.hook_patch[k]));
+    jkv(&g, "calls", h.calls);
+    jkv(&g, "swapped", h.swapped);
+    jkv(&g, "samples", h.samples);
+    jkv(&g, "self_ticks", h.self_ticks);
+    jkv(&g, "orig_ticks", h.orig_ticks);
+    jput(L'}');
+  }
+  jput(L'}');
+  jkey(&top, "getters_missing");
+  jput(L'[');
+  f = true;
+  for (uint32_t k = 0; k < kGetters; ++k) {
+    if (!(s.getters_missing & (1u << k))) continue;
+    if (!f) jput(L',');
+    f = false;
+    jstr(kGetterNames[k]);
+  }
+  jput(L']');
+  jraw(L"\n");
+
+  jkey(&top, "patch");
+  f = true;
+  jput(L'{');
+  for (uint32_t k = 0; k < kPatchStats; ++k) jkv(&f, dt::snap::kPatchStatNames[k], s.patch[k]);
+  jput(L'}');
+  jkey(&top, "counters");
+  f = true;
+  jput(L'{');
+  for (uint32_t c = 0; c < kCounters; ++c) jkv(&f, kCounterNames[c], s.counters[c]);
+  jput(L'}');
+  jraw(L"\n");
+
+  jkey(&top, "how_sampled");
+  f = true;
+  jput(L'{');
+  for (uint32_t r = 0; r < kRoles; ++r) {
+    jkey(&f, kRoleNames[r]);
+    bool g = true;
+    jput(L'{');
+    for (uint32_t h = 0; h < kHows; ++h) jkv(&g, kHowNames[h], s.how_sampled[r][h]);
+    jput(L'}');
+  }
+  jraw(L"}}\n");
+  jflush();
+}
+
+int theme_stats_with_dll(const Target& t, const DllImage& dll) {
+  DWORD err = 0;
+  OurModules m;
+  if (!scan_our_modules(t.pid, dll.path, nullptr, &m, &err)) {
+    return fail(kWinApi, L"снимок модулей pid %lu: ошибка %lu", t.pid, err);
+  }
+  if (!m.any[kTheme]) return fail(kNotLoaded, L"тема не загружена в pid %lu", t.pid);
+  if (!m.ours[kTheme]) {
+    return fail(kForeign, L"в pid %lu модуль с именем %s из другого каталога — не трогаю", t.pid,
+                kDllNames[kTheme][kArchIndex]);
+  }
+  HANDLE rd = nullptr;
+  int rc = open_for_read(t, &rd);
+  if (rc != kOk) return rc;
+  // Модуль в памяти — тот же файл: RVA DtThemeStats берётся из файла.
+  if (!headers_match(rd, m.base[kTheme], dll)) {
+    CloseHandle(rd);
+    return fail(kForeign, L"модуль в pid %lu не совпадает с файлом %s (пересобран?) — не трогаю", t.pid,
+                kDllNames[kTheme][kArchIndex]);
+  }
+  dt::tstat::ThemeStats s;
+  if (!read_theme_stats(rd, m.base[kTheme], dll, &s)) {
+    rc = fail(kDumpFailed, L"счётчики темы в pid %lu не прошли проверку (magic, версия, размер, Machine)", t.pid);
+  } else {
+    print_theme_stats(s);
+    rc = kOk;
+  }
+  CloseHandle(rd);
+  return rc;
+}
+
+// Те же проверки цели и блокировка операции, что у probe-dump, без 25-секундного наблюдения;
+// удалённого потока нет, процесс открывается только на чтение.
+int cmd_theme_stats(DWORD want) {
+  Target t;
+  int rc = select_target(want, &t);
+  if (rc != kOk) return rc;
+  rc = check_bitness(t);
+  HANDLE op = nullptr;
+  if (rc == kOk) rc = acquire_op_lock(t.pid, &op);
+  if (rc == kOk) {
+    DllImage dll;
+    DllStatus ds = open_dll(kTheme, &dll);
+    if (ds != kDllOk) {
+      rc = fail(kBadDll, L"%s: %s (нужен для RVA DtThemeStats)", kDllNames[kTheme][kArchIndex], dll_status_text(ds));
+    } else {
+      rc = theme_stats_with_dll(t, dll);
+      close_dll(&dll);
+    }
+  }
+  release_op_lock(&op);
+  close_target(&t);
+  return rc;
+}
+
+// ---------------------------------------------------------------------------
 // Состояние: без заголовков окон
 
 const wchar_t* module_text(const OurModules& m, Kind k) {
@@ -1766,6 +2039,7 @@ int wmain(int argc, wchar_t** argv) {
   if (eq(cmd, L"probe-unload")) return cmd_unload(kProbe, pid);
   if (eq(cmd, L"status")) return cmd_status(pid);
   if (eq(cmd, L"probe-dump")) return cmd_dump(pid);
+  if (eq(cmd, L"theme-stats")) return cmd_theme_stats(pid);
   if (!eq(cmd, L"help") && !eq(cmd, L"--help") && !eq(cmd, L"-h") && !eq(cmd, L"/?")) {
     warn(L"неизвестная команда: %s\n", cmd);
   }

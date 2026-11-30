@@ -2,3 +2,4 @@ LIBRARY
 EXPORTS
   DtStart
   DtStop
+  DtThemeStats DATA

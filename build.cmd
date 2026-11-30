@@ -3,7 +3,7 @@ rem SPDX-License-Identifier: MIT
 rem Сборка одной битности: build.cmd x86^|x64 [debug]
 rem vswhere -> vcvarsall -> cl/lib/link, без CMake. Артефакты в out\<arch>\.
 rem Шаги: core.lib, patch.lib, DLL темы и probe, загрузчик, тестовые DLL и tests.exe,
-rem проверка импортов (dumpbin /dependents), прогон tests.exe.
+rem проверка импортов (dumpbin /dependents), копия палитры, прогон tests.exe.
 setlocal EnableExtensions EnableDelayedExpansion
 
 set "ARCH=%~1"
@@ -92,6 +92,10 @@ call :check_deps "%OUT%\testlib.dll" "kernel32.dll" || goto fail
 call :check_deps "%OUT%\testcons.dll" "kernel32.dll testlib.dll" || goto fail
 call :check_deps "%OUT%\testlate.dll" "kernel32.dll testlib.dll" || goto fail
 call :check_deps "%OUT%\tests.exe" "kernel32.dll testlib.dll testcons.dll" || goto fail
+
+rem --- палитра рядом с DLL темы: out\<arch>\themes\default\palette.json -----
+if not exist "%OUT%\themes\default" mkdir "%OUT%\themes\default"
+copy /y "%ROOT%\themes\default\palette.json" "%OUT%\themes\default\palette.json" >nul || goto fail
 
 rem --- тесты --------------------------------------------------------------
 echo [test] %OUT%\tests.exe

@@ -299,15 +299,19 @@ Status Engine::patch_iats() {
   return c.st;
 }
 
-void Engine::restore(const JournalEntry& e) {
+void Engine::restore(const JournalEntry& e, UnpatchMode mode) {
+  // Под loader lock ссылка на модуль не берётся и FreeLibrary не вызывается.
+  const bool pinned = mode != kLoaderLock;
+  const DWORD flags =
+      GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | (pinned ? 0u : GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT);
   HMODULE pin = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, static_cast<LPCWSTR>(e.slot), &pin)) {
+  if (!GetModuleHandleExW(flags, static_cast<LPCWSTR>(e.slot), &pin)) {
     ++stats_.module_gone;
     return;
   }
   if (pin != e.module) {
     ++stats_.module_gone;
-    FreeLibrary(pin);
+    if (pinned) FreeLibrary(pin);
     return;
   }
   Status w;
@@ -324,7 +328,7 @@ void Engine::restore(const JournalEntry& e) {
   } else {
     ++stats_.mismatched;
   }
-  FreeLibrary(pin);
+  if (pinned) FreeLibrary(pin);
 }
 
 bool Engine::second_cb(void* ctx, void** slot, bool) {
@@ -340,19 +344,20 @@ bool Engine::second_cb(void* ctx, void** slot, bool) {
   return true;
 }
 
-void Engine::unpatch() {
+void Engine::unpatch(UnpatchMode mode) {
   // 1. IAT по журналу, в обратном порядке.
   for (uint32_t i = njournal_; i-- > 0;) {
-    if (journal_[i].kind != kEat) restore(journal_[i]);
+    if (journal_[i].kind != kEat) restore(journal_[i], mode);
   }
   // 2. EAT по журналу.
   for (uint32_t i = njournal_; i-- > 0;) {
-    if (journal_[i].kind == kEat) restore(journal_[i]);
+    if (journal_[i].kind == kEat) restore(journal_[i], mode);
   }
   njournal_ = 0;
   // 3. Второй обход: адреса стаба или хука, которые модули получили после
-  //    патча (поздняя загрузка, delay-load через GetProcAddress).
-  if (nhooks_ != 0) {
+  //    патча (поздняя загрузка, delay-load через GetProcAddress). Под loader lock
+  //    не делается: адреса стабов в поздних IAT безопасны после шага 4.
+  if (nhooks_ != 0 && mode != kLoaderLock) {
     HMODULE mods[kMaxModules];
     uint32_t n = enum_modules(mods, kMaxModules);
     WalkCtx c;

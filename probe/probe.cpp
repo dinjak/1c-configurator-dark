@@ -899,7 +899,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reserved == nullptr && g_lock_ready) {
       if (g_active) {
         InterlockedExchange(&g_active, 0);
-        g_engine.unpatch();
+        g_engine.unpatch(patch::kLoaderLock);
       }
       close_guard();
       DeleteCriticalSection(&g_lock);

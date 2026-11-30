@@ -254,6 +254,53 @@ TEST(patch_repeat_cycles) {
   CHECK(reinterpret_cast<void*>(GetProcAddress(m, "tl_add")) == orig_add);
 }
 
+TEST(patch_unpatch_loader_lock) {
+  // Аварийный откат из DllMain: журнал IAT/EAT восстановлен, второго обхода нет, у
+  // позднего модуля в IAT остаётся стаб, и вызов через него идёт в исходную функцию.
+  HMODULE m = lib();
+  void* orig_add = reinterpret_cast<void*>(GetProcAddress(m, "tl_add"));
+  void* orig_mul = reinterpret_cast<void*>(GetProcAddress(m, "tl_mul"));
+  CHECK_EQ(tc_add(2, 3), 5);  // delay-слот связан до патча
+  g_eng.init(nullptr);
+  void* stub_add = nullptr;
+  CHECK_EQ(g_eng.hook_export(m, "tl_add", reinterpret_cast<void*>(&hook_add), reinterpret_cast<void**>(&g_add),
+                             &stub_add),
+           patch::kOk);
+  CHECK_EQ(g_eng.hook_export(m, "tl_mul", reinterpret_cast<void*>(&hook_mul), reinterpret_cast<void**>(&g_mul)),
+           patch::kOk);
+  CHECK_EQ(g_eng.patch_iats(), patch::kOk);
+  CHECK_EQ(call_add(2, 3), 1005);
+  CHECK_EQ(tc_add(2, 3), 1005);
+  HMODULE late = LoadLibraryW(L"testlate.dll");
+  CHECK(late != nullptr);
+  BinFn tlate_add = late ? reinterpret_cast<BinFn>(GetProcAddress(late, "tlate_add")) : nullptr;
+  CHECK(tlate_add != nullptr);
+  if (tlate_add) CHECK_EQ(tlate_add(2, 3), 1005);
+  CHECK(g_eng.count_iat_slots(stub_add) >= 1);
+  const uint32_t journal = g_eng.journal_size();
+  CHECK(journal >= 4);  // 2 EAT + IAT tests.exe + delay-слот testcons
+
+  g_eng.unpatch(patch::kLoaderLock);
+  const patch::Stats& st = g_eng.stats();
+  CHECK_EQ(st.eat_restored, 2u);
+  CHECK_EQ(st.iat_restored, journal - 2);
+  CHECK_EQ(st.second_pass, 0u);
+  CHECK_EQ(st.mismatched, 0u);
+  CHECK_EQ(st.module_gone, 0u);
+  CHECK_EQ(g_eng.journal_size(), 0u);
+  CHECK_EQ(g_eng.hook_count(), 0u);
+
+  CHECK_EQ(call_add(2, 3), 5);
+  CHECK_EQ(tc_add(2, 3), 5);
+  CHECK(reinterpret_cast<void*>(GetProcAddress(m, "tl_add")) == orig_add);
+  CHECK(reinterpret_cast<void*>(GetProcAddress(m, "tl_mul")) == orig_mul);
+  // Второго обхода не было: стаб в IAT позднего модуля остался и ведёт в исходную.
+  CHECK(g_eng.count_iat_slots(stub_add) >= 1);
+  if (tlate_add) CHECK_EQ(tlate_add(2, 3), 5);
+  CHECK_EQ(reinterpret_cast<BinFn>(stub_add)(2, 3), 5);
+  if (late) FreeLibrary(late);
+}
+
 namespace {
 
 patch::Inflight g_inflight;

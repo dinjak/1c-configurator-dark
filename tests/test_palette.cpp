@@ -55,8 +55,9 @@ TEST(palette_default_file) {
   CHECK(g_p.ctx[kHelp].has_bg && g_p.ctx[kHelp].bg == 0x24242C);
   CHECK(g_p.ctx[kDialog].has_bg && g_p.ctx[kDialog].bg == 0x3C3C4A);
   CHECK(!g_p.ctx[kGdi].has_bg);
-  CHECK_EQ(g_p.count[kFill], 60u);
-  CHECK_EQ(g_p.count[kText], 39u);
+  // M4: +19 заливок и +14 записей текста (дизайнер, утверждено владельцем 2026-11-30).
+  CHECK_EQ(g_p.count[kFill], 79u);
+  CHECK_EQ(g_p.count[kText], 53u);
   CHECK(g_p.fallback.pale_min == 0.55 && g_p.fallback.bg_l_lo == 0.14 && g_p.fallback.bg_l_hi == 0.30);
   CHECK(g_p.fallback.min_contrast == 5.5);
   CHECK(g_p.dup.max_dx == 3 && g_p.dup.max_dy == 3 && g_p.dup.ring == 256);
@@ -69,8 +70,54 @@ TEST(palette_default_file) {
   CHECK_EQ(g_e.resolve(kText, kEditor, 0xFF0000).rgb, 0xDC8500u);
   CHECK_EQ(g_e.resolve(kText, kEditor, 0x000000).rgb, 0xF8F8E8u);
   CHECK_EQ(g_e.resolve(kText, kEditor, 0x0000FF).rgb, 0xF8F8E8u);
-  CHECK_EQ(g_e.resolve(kText, kEditor, 0x008000).rgb, 0x4B90C7u);
-  CHECK_EQ(g_e.resolve(kText, kEditor, 0x963200).rgb, 0xE86020u);
+  // Схема владельца 2026-11-30 «ровно как в схеме»: без осветления.
+  CHECK_EQ(g_e.resolve(kText, kEditor, 0x008000).rgb, 0x4585B8u);
+  CHECK_EQ(g_e.resolve(kText, kEditor, 0x963200).rgb, 0xBA3E00u);
+  // Сценарий C: целевая схема владельца в 1cv8.pfl — неподвижные точки, без min_contrast.
+  const uint32_t text_fixed[] = {0xDC8500, 0xF8F8E8, 0xC82626, 0x4585B8, 0xBA3E00};
+  for (uint32_t c : text_fixed) {
+    Resolved r = g_e.resolve(kText, kEditor, c);
+    CHECK_EQ(r.rgb, c);
+    CHECK_EQ(r.how, kHowFixed);
+  }
+  const uint32_t fill_fixed[] = {0x202028, 0xA01E64, 0x525278, 0x8465C5, 0xB4B4B4, 0x4133A3};
+  for (uint32_t c : fill_fixed) CHECK_EQ(g_e.resolve(kFill, kEditor, c).rgb, c);
+  // M4a: интерфейс (ctx "*") и справка.
+  CHECK_EQ(g_e.resolve(kFill, kEditor, 0xFAF9F3).rgb, 0x2F2F3Bu);
+  CHECK_EQ(g_e.resolve(kFill, kHelp, 0xF1EEE4).rgb, 0x2F2F3Bu);
+  CHECK_EQ(g_e.resolve(kFill, kEditor, 0xCCE3FF).rgb, 0x3A5A8Cu);
+  CHECK_EQ(g_e.resolve(kFill, kEditor, 0xFFE83C).rgb, 0x665800u);
+  CHECK_EQ(g_e.resolve(kText, kEditor, 0x333333).rgb, 0xE6E4D6u);
+  CHECK_EQ(g_e.resolve(kText, kHelp, 0xB38000).rgb, 0xF8B84Au);
+  CHECK_EQ(g_e.resolve(kText, kHelp, 0x000040).rgb, 0xB8C4FFu);
+  CHECK_EQ(g_e.resolve(kText, kHelp, 0xB22222).rgb, 0xF58080u);
+}
+
+TEST(palette_copy_beside_dll) {
+  // build.cmd кладёт копию рядом с DLL темы: её и читает DtStart.
+#if defined(_WIN64)
+  const char* rel = "out/x64/themes/default/palette.json";
+#else
+  const char* rel = "out/x86/themes/default/palette.json";
+#endif
+  char* copy = nullptr;
+  char* src = nullptr;
+  size_t clen = 0, slen = 0;
+  CHECK(t::read_file(rel, &copy, &clen));
+  CHECK(t::read_file("themes/default/palette.json", &src, &slen));
+  if (copy != nullptr && src != nullptr) {
+    CHECK_EQ(clen, slen);
+    CHECK(clen == slen && memcmp(copy, src, clen) == 0);
+    Diag d;
+    bool ok = parse_palette(copy, clen, &g_p, &d);
+    if (!ok) printf("  %s: %s at %s\n", rel, status_name(d.status), d.where);
+    CHECK(ok);
+    bool inited = ok && g_e.init(g_p, &d);
+    if (ok && !inited) printf("  %s init: %s at %s\n", rel, status_name(d.status), d.where);
+    CHECK(inited);
+  }
+  free(copy);
+  free(src);
 }
 
 TEST(palette_valid_full) {

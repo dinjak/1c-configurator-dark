@@ -42,6 +42,12 @@ const uint32_t kStubSize = 16;
 
 enum Kind : uint8_t { kEat = 1, kIat = 2, kIatDelay = 3 };
 
+// Режим отката. kLoaderLock — из DllMain(DLL_PROCESS_DETACH, reserved == NULL), под
+// loader lock: владелец слота проверяется GetModuleHandleExW(FROM_ADDRESS |
+// UNCHANGED_REFCOUNT) без FreeLibrary, второго обхода IAT нет (K32EnumProcessModules
+// под loader lock не зовётся); стабы, как и в kNormal, переводятся на исходные функции.
+enum UnpatchMode : uint8_t { kNormal = 0, kLoaderLock = 1 };
+
 struct JournalEntry {
   void* slot;
   uintptr_t old_value;
@@ -92,8 +98,9 @@ class Engine {
   // Все загруженные модули, кроме exclude: слот IAT с исходным адресом -> hook.
   // Журнал полон — слот не меняется, возвращается kErrJournalFull.
   Status patch_iats();
-  // Полный откат в порядке из заголовка. Повторный вызов безвреден.
-  void unpatch();
+  // Полный откат в порядке из заголовка (kLoaderLock — без второго обхода). Повторный
+  // вызов безвреден.
+  void unpatch(UnpatchMode mode = kNormal);
 
   const Stats& stats() const { return stats_; }
   uint32_t hook_count() const { return nhooks_; }
@@ -106,7 +113,7 @@ class Engine {
  private:
   Region* region_for(HMODULE provider, uint32_t image_size, Status* why);
   bool journal_push(const JournalEntry& e);
-  void restore(const JournalEntry& e);
+  void restore(const JournalEntry& e, UnpatchMode mode);
   static bool patch_cb(void* ctx, void** slot, bool delay);
   static bool second_cb(void* ctx, void** slot, bool delay);
   static bool count_cb(void* ctx, void** slot, bool delay);
