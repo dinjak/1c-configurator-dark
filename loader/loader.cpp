@@ -8,6 +8,7 @@
 // параметра --dll нет. Коды выхода — таблица docs/architecture.md, «Загрузчик».
 // probe-dump вызывает DtDump probe и печатает снимок DtSnapshot как JSON в stdout.
 // theme-stats читает экспорт темы DtThemeStats ReadProcessMemory, без удалённого потока.
+// redraw (M5) перерисовывает окна цели механизмом R1–R5/R3x без DLL и без записи в процесс.
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdarg.h>
@@ -37,6 +38,7 @@ enum : int {
   kBusy = 17,
   kDumpFailed = 18,  // probe-dump / theme-stats: данные не получены или не прошли проверку
   kStartKept = 19,  // DtStart не завершён, модуль оставлен в процессе
+  kRedrawIncomplete = 20,  // основная операция выполнена, перерисовка не завершена
 };
 
 #if defined(_M_X64)
@@ -137,25 +139,34 @@ int fail(int code, const wchar_t* fmt, ...) {
 const wchar_t kUsageText[] =
     L"cfgdark — тёмная тема конфигуратора 1С\n"
     L"\n"
-    L"Использование: cfgdark_<x86|x64> <команда> [--pid N]\n"
-    L"  load          загрузить тему в открытый конфигуратор\n"
-    L"  unload        выгрузить тему\n"
+    L"Использование: cfgdark_<x86|x64> <команда> [параметры] [--pid N]\n"
+    L"  load [--no-redraw]    загрузить тему в открытый конфигуратор, затем перерисовка\n"
+    L"                        R1 (all) и R4 (webkit; нет WebKit.dll — R4 пропускается)\n"
+    L"  unload [--no-redraw]  выгрузить тему, затем та же перерисовка R1 all + R4 webkit\n"
     L"  status        состояние: цель, битность, загружены ли тема и probe\n"
     L"  probe-load    загрузить диагностическую DLL\n"
     L"  probe-dump    снять данные probe: JSON в stdout, счётчики эпохи обнуляются\n"
     L"  probe-unload  выгрузить probe\n"
     L"  theme-stats   счётчики темы: JSON в stdout, только чтение памяти\n"
+    L"  redraw <list|R1|R2|R3|R3x|R4|R5> [--scope all|top|child|webkit] [--list]\n"
+    L"                перерисовать окна цели, без DLL и записи в процесс; list — только\n"
+    L"                перечень окон; область по умолчанию: R1, R2, R4 — all, R3 — top,\n"
+    L"                R3x, R5 — webkit; --list — строка на окно (без заголовков)\n"
+    L"  --no-redraw   load/unload без перерисовки (ни R1, ни R4)\n"
     L"  --pid N       выбрать процесс; все проверки цели остаются\n"
     L"\n"
     L"Цель — 1cv8.exe с видимым окном «Конфигуратор». Перед загрузкой загрузчик\n"
     L"сам наблюдает окно 25 с. DLL берётся только из каталога загрузчика.\n"
     L"Коды выхода: 0 успех, 2 использование, 3 нет цели, 4 цель неоднозначна,\n"
-    L"5 окно не простояло 25 с, 6 битность, 7 DLL, 10 уже загружено, 11 WinAPI,\n"
+    L"5 окно не простояло 25 с (redraw: процессу меньше 25 с), 6 битность, 7 DLL,\n"
+    L"10 уже загружено, 11 WinAPI,\n"
     L"12 DtStart вернул ошибку (DLL выгружена), 13 не загружено, 14 DtStop, 15 модуль остался,\n"
     L"16 чужой модуль, 17 над pid уже идёт операция другого загрузчика,\n"
     L"18 probe-dump: DtDump не завершился за 5 с, вернул ошибку или снимок не прошёл проверку;\n"
     L"   theme-stats: счётчики темы не прошли проверку,\n"
-    L"19 DtStart не завершён, модуль оставлен в процессе (выгрузка — unload / probe-unload).\n";
+    L"19 DtStart не завершён, модуль оставлен в процессе (выгрузка — unload / probe-unload),\n"
+    L"20 перерисовка не завершена (таймаут, не отвечает, окно не вернулось, переполнение\n"
+    L"   перечня); основная операция load/unload выполнена, причина в stderr.\n";
 
 int usage() {
   write_text(STD_OUTPUT_HANDLE, kUsageText);
@@ -1005,42 +1016,646 @@ int free_module(HANDLE proc, DWORD pid, Kind kind, const DllImage& dll, BYTE* ba
 }
 
 // ---------------------------------------------------------------------------
-// Перерисовка R1: InvalidateRect + UpdateWindow видимым окнам целевого pid и их
-// дочерним, без широковещания. Механизм выбирается на M5.
+// Перерисовка (M5): R1–R5 и R3x только окнам целевого pid. Без широковещания, PostMessage и
+// SendNotifyMessage; сообщения — только скалярные (lParam без указателей) через
+// SendMessageTimeoutW, 1000 мс на сообщение, 10 с на команду. Процесс на запись не открывается.
+// Сначала снимок окон, потом действия сверху вниз; перед каждым действием окно перепроверяется
+// (IsWindow и тот же pid). Первый таймаут или зависшее окно верхнего уровня — дальше ничего не
+// шлём, код 20. Заголовки окон не читаются и не печатаются.
 
-struct RedrawCtx {
-  DWORD pid;
-  int count;
+enum Mech { kMechList, kMechR1, kMechR2, kMechR3, kMechR3x, kMechR4, kMechR5, kMechCount };
+const wchar_t* const kMechNames[kMechCount] = {L"list", L"R1", L"R2", L"R3", L"R3x", L"R4", L"R5"};
+
+enum Scope { kScopeAll, kScopeTop, kScopeChild, kScopeWebkit, kScopeCount };
+const wchar_t* const kScopeNames[kScopeCount] = {L"all", L"top", L"child", L"webkit"};
+// Область по умолчанию: list, R1, R2, R4 — all; R3 — top; R3x, R5 — webkit.
+const int kMechScope[kMechCount] = {kScopeAll, kScopeAll, kScopeAll, kScopeTop, kScopeWebkit, kScopeAll, kScopeWebkit};
+
+const DWORD kMsgTimeoutMs = 1000;     // одно сообщение
+const DWORD kRedrawBudgetMs = 10000;  // вся перерисовка
+const DWORD kRespondTimeoutMs = 2000;  // WM_NULL окну «Конфигуратор» после действий
+const DWORD kRestorePollMs = 1000;     // R5: ожидание возврата размера
+const DWORD kRestoreStepMs = 20;
+const int kMaxWins = 1024;
+const int kMaxMods = 1024;
+const wchar_t kWebKitName[] = L"WebKit.dll";
+
+enum : DWORD {
+  kWfVisible = 1,
+  kWfChild = 2,  // стиль WS_CHILD
+  kWfZoomed = 4,
+  kWfIconic = 8,
+  kWfLayered = 16,
+  kWfWebkit = 32,  // GWLP_HINSTANCE в образе WebKit.dll цели
+  kWfTarget = 64,
 };
 
-void redraw_one(HWND hwnd, RedrawCtx* c) {
+enum WinResult : BYTE {
+  kResTarget,      // цель, действие ещё не выполнялось (list)
+  kResOutOfScope,  // не цель
+  kResDone,
+  kResGone,
+  kResIconic,
+  kResZoomed,
+  kResTimeout,
+  kResNotRestored,
+  kResError,
+  kResNotSent,  // после таймаута, зависшего окна или исчерпания 10 с
+};
+const wchar_t* const kResNames[] = {L"target",         L"out_of_scope", L"done",         L"gone",  L"skipped_iconic",
+                                    L"skipped_zoomed", L"timeout",      L"not_restored", L"error", L"not_sent"};
+
+struct WinEntry {
+  HWND hwnd;
+  int depth;  // 0 — верхний уровень
+  DWORD flags;
+  BYTE result;
+  LONG w, h;  // R5: исходный размер окна (GetWindowRect в DPI-контексте окна)
+};
+
+// Перечень — статический, одна команда на процесс загрузчика.
+WinEntry g_wins[kMaxWins];
+int g_nwins = 0;
+bool g_wins_overflow = false;
+
+struct ModRange {
+  BYTE* base;
+  DWORD size;
+  wchar_t name[65];  // basename, не длиннее 64
+};
+ModRange g_mods[kMaxMods];
+int g_nmods = 0;
+
+struct ModScan {
+  bool table;  // заполнять g_mods (только --list)
+  bool webkit;
+  BYTE* wk_base;
+  DWORD wk_size;
+};
+
+bool collect_mods(void* ctx, const MODULEENTRY32W& me) {
+  ModScan* s = static_cast<ModScan*>(ctx);
+  if (!s->webkit && ieq(me.szModule, kWebKitName)) {
+    s->webkit = true;
+    s->wk_base = me.modBaseAddr;
+    s->wk_size = me.modBaseSize;
+  }
+  if (s->table && g_nmods < kMaxMods) {
+    ModRange& m = g_mods[g_nmods++];
+    m.base = me.modBaseAddr;
+    m.size = me.modBaseSize;
+    int i = 0;
+    for (; i < 64 && me.szModule[i]; ++i) m.name[i] = me.szModule[i];
+    m.name[i] = 0;
+  }
+  return true;
+}
+
+bool in_range(const void* p, const BYTE* base, DWORD size) {
+  const BYTE* b = static_cast<const BYTE*>(p);
+  return base != nullptr && b >= base && static_cast<SIZE_T>(b - base) < size;
+}
+
+const wchar_t* module_of(HWND h) {
+  const void* hi = reinterpret_cast<const void*>(GetWindowLongPtrW(h, GWLP_HINSTANCE));
+  for (int i = 0; i < g_nmods; ++i) {
+    if (in_range(hi, g_mods[i].base, g_mods[i].size)) return g_mods[i].name;
+  }
+  return L"?";
+}
+
+bool window_alive(HWND h, DWORD pid) {
+  if (h == nullptr || !IsWindow(h)) return false;
+  DWORD p = 0;
+  GetWindowThreadProcessId(h, &p);
+  return p == pid;
+}
+
+// --- снимок окон
+
+struct WinEnum {
+  DWORD pid;
+  HWND root;
+  HWND desktop;
+};
+
+bool push_window(HWND h, int depth) {
+  if (g_nwins >= kMaxWins) {
+    g_wins_overflow = true;
+    return false;
+  }
+  WinEntry& e = g_wins[g_nwins++];
+  e.hwnd = h;
+  e.depth = depth;
+  e.flags = 0;
+  e.result = kResOutOfScope;
+  e.w = e.h = 0;
+  return true;
+}
+
+BOOL CALLBACK enum_top_pid(HWND h, LPARAM lp) {
+  const WinEnum* c = reinterpret_cast<const WinEnum*>(lp);
   DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != c->pid || !IsWindowVisible(hwnd)) return;
-  InvalidateRect(hwnd, nullptr, TRUE);
-  UpdateWindow(hwnd);
-  ++c->count;
+  GetWindowThreadProcessId(h, &pid);
+  if (pid != c->pid) return TRUE;
+  return push_window(h, 0) ? TRUE : FALSE;
 }
 
-BOOL CALLBACK redraw_child(HWND hwnd, LPARAM lp) {
-  redraw_one(hwnd, reinterpret_cast<RedrawCtx*>(lp));
-  return TRUE;
+// Глубина по цепочке родителей (GA_PARENT: у всплывающих окон GetParent вернул бы владельца).
+int depth_under(HWND h, const WinEnum& c) {
+  int d = 1;
+  HWND p = GetAncestor(h, GA_PARENT);
+  for (; d < 64 && p != nullptr && p != c.root && p != c.desktop; ++d) p = GetAncestor(p, GA_PARENT);
+  return d;
 }
 
-BOOL CALLBACK redraw_top(HWND hwnd, LPARAM lp) {
-  RedrawCtx* c = reinterpret_cast<RedrawCtx*>(lp);
+BOOL CALLBACK enum_child_pid(HWND h, LPARAM lp) {
+  const WinEnum* c = reinterpret_cast<const WinEnum*>(lp);
   DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != c->pid || !IsWindowVisible(hwnd)) return TRUE;
-  redraw_one(hwnd, c);
-  EnumChildWindows(hwnd, redraw_child, lp);
-  return TRUE;
+  GetWindowThreadProcessId(h, &pid);
+  if (pid != c->pid) return TRUE;
+  return push_window(h, depth_under(h, *c)) ? TRUE : FALSE;
 }
 
-int redraw(DWORD pid) {
-  RedrawCtx c = {pid, 0};
-  EnumWindows(redraw_top, reinterpret_cast<LPARAM>(&c));
-  return c.count;
+// Верхний уровень pid (в т.ч. с владельцем, видимые и скрытые) и все их потомки того же pid.
+void snapshot_windows(DWORD pid) {
+  g_nwins = 0;
+  g_wins_overflow = false;
+  WinEnum c = {pid, nullptr, GetDesktopWindow()};
+  EnumWindows(enum_top_pid, reinterpret_cast<LPARAM>(&c));
+  const int ntop = g_nwins;
+  for (int i = 0; i < ntop && !g_wins_overflow; ++i) {
+    c.root = g_wins[i].hwnd;
+    EnumChildWindows(c.root, enum_child_pid, reinterpret_cast<LPARAM>(&c));
+  }
+  // Действия сверху вниз: устойчивая сортировка по глубине.
+  for (int i = 1; i < g_nwins; ++i) {
+    WinEntry e = g_wins[i];
+    int j = i;
+    for (; j > 0 && g_wins[j - 1].depth > e.depth; --j) g_wins[j] = g_wins[j - 1];
+    g_wins[j] = e;
+  }
+}
+
+void fill_flags(WinEntry* e, const ModScan& ms) {
+  HWND h = e->hwnd;
+  const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+  const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+  DWORD f = 0;
+  if (IsWindowVisible(h)) f |= kWfVisible;
+  if (style & WS_CHILD) f |= kWfChild;
+  if (IsZoomed(h)) f |= kWfZoomed;
+  if (IsIconic(h)) f |= kWfIconic;
+  if (ex & WS_EX_LAYERED) f |= kWfLayered;
+  if (ms.webkit &&
+      in_range(reinterpret_cast<const void*>(GetWindowLongPtrW(h, GWLP_HINSTANCE)), ms.wk_base, ms.wk_size)) {
+    f |= kWfWebkit;
+  }
+  e->flags = f;
+}
+
+bool in_scope(const WinEntry& e, int scope) {
+  const bool vis = (e.flags & kWfVisible) != 0;  // IsWindowVisible учитывает и предков
+  switch (scope) {
+    case kScopeAll: return vis;
+    case kScopeTop: return vis && e.depth == 0;
+    case kScopeChild: return vis && (e.flags & kWfChild) != 0;
+    case kScopeWebkit: return (e.flags & kWfWebkit) != 0;  // видимые и скрытые (решение владельца)
+  }
+  return false;
+}
+
+// --- DPI: размеры окна в его собственном DPI-контексте. Функции user32 Windows 10 1607+
+// берутся через GetProcAddress: на старой системе — без переключения, загрузчик стартует.
+
+typedef DPI_AWARENESS_CONTEXT(WINAPI* GetWindowDpiCtxFn)(HWND);
+typedef DPI_AWARENESS_CONTEXT(WINAPI* SetThreadDpiCtxFn)(DPI_AWARENESS_CONTEXT);
+
+struct DpiApi {
+  bool init;
+  GetWindowDpiCtxFn get;
+  SetThreadDpiCtxFn set;
+};
+DpiApi g_dpi = {false, nullptr, nullptr};
+
+DPI_AWARENESS_CONTEXT dpi_enter(HWND h) {
+  if (!g_dpi.init) {
+    g_dpi.init = true;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32 != nullptr) {
+      g_dpi.get = reinterpret_cast<GetWindowDpiCtxFn>(
+          reinterpret_cast<void*>(GetProcAddress(u32, "GetWindowDpiAwarenessContext")));
+      g_dpi.set = reinterpret_cast<SetThreadDpiCtxFn>(
+          reinterpret_cast<void*>(GetProcAddress(u32, "SetThreadDpiAwarenessContext")));
+    }
+  }
+  if (g_dpi.get == nullptr || g_dpi.set == nullptr) return nullptr;
+  DPI_AWARENESS_CONTEXT c = g_dpi.get(h);
+  return c != nullptr ? g_dpi.set(c) : nullptr;
+}
+
+void dpi_leave(DPI_AWARENESS_CONTEXT prev) {
+  if (prev != nullptr && g_dpi.set != nullptr) g_dpi.set(prev);
+}
+
+bool client_size(HWND h, LONG* cx, LONG* cy) {
+  DPI_AWARENESS_CONTEXT prev = dpi_enter(h);
+  RECT r;
+  bool ok = GetClientRect(h, &r) != 0;
+  dpi_leave(prev);
+  if (!ok) return false;
+  *cx = r.right - r.left;
+  *cy = r.bottom - r.top;
+  return true;
+}
+
+// Вызывающий держит DPI-контекст окна.
+bool window_size(HWND h, LONG* w, LONG* hgt) {
+  RECT r;
+  if (!GetWindowRect(h, &r)) return false;
+  *w = r.right - r.left;
+  *hgt = r.bottom - r.top;
+  return true;
+}
+
+// --- действия
+
+WinResult gone_or(HWND h, DWORD pid, WinResult r) { return window_alive(h, pid) ? r : kResGone; }
+
+WinResult send_scalar(HWND h, DWORD pid, UINT msg, WPARAM w, LPARAM l) {
+  DWORD_PTR res = 0;
+  SetLastError(ERROR_SUCCESS);
+  if (SendMessageTimeoutW(h, msg, w, l, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, kMsgTimeoutMs, &res) != 0) {
+    return kResDone;
+  }
+  DWORD e = GetLastError();
+  if (!window_alive(h, pid)) return kResGone;
+  // Таймаут и отказ по SMTO_ABORTIFHUNG (ошибка 0 или ERROR_TIMEOUT) — прекращаем рассылку.
+  return (e == ERROR_TIMEOUT || e == ERROR_SUCCESS) ? kResTimeout : kResError;
+}
+
+WinResult act_r1(HWND h, DWORD pid) {
+  // Без RDW_UPDATENOW / RDW_ERASENOW: окно рисует себя само, загрузчик не ждёт его потока.
+  if (RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_NOCHILDREN)) return kResDone;
+  return gone_or(h, pid, kResError);
+}
+
+WinResult act_r2(HWND h, DWORD pid) {
+  const UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED |
+                 SWP_ASYNCWINDOWPOS;
+  if (SetWindowPos(h, nullptr, 0, 0, 0, 0, f)) return kResDone;
+  return gone_or(h, pid, kResError);
+}
+
+LPARAM size_lparam(LONG cx, LONG cy) {
+  if (cx < 0) cx = 0;
+  if (cy < 0) cy = 0;
+  if (cx > 0xFFFF) cx = 0xFFFF;
+  if (cy > 0xFFFF) cy = 0xFFFF;
+  return MAKELPARAM(static_cast<WORD>(cx), static_cast<WORD>(cy));
+}
+
+// R3: WM_SIZE с текущим размером клиентской области; R3x: сначала (cx − 1, cy), затем (cx, cy).
+// Реального ресайза нет: окно только пересчитывает раскладку.
+WinResult act_size(HWND h, DWORD pid, bool twice) {
+  if (IsIconic(h)) return kResIconic;
+  LONG cx = 0, cy = 0;
+  if (!client_size(h, &cx, &cy)) return gone_or(h, pid, kResError);
+  const WPARAM kind = IsZoomed(h) ? SIZE_MAXIMIZED : SIZE_RESTORED;
+  if (twice) {
+    WinResult r = send_scalar(h, pid, WM_SIZE, kind, size_lparam(cx > 0 ? cx - 1 : 0, cy));
+    if (r != kResDone) return r;
+  }
+  return send_scalar(h, pid, WM_SIZE, kind, size_lparam(cx, cy));
+}
+
+WinResult act_msgs(HWND h, DWORD pid, const UINT* msgs, int n) {
+  for (int i = 0; i < n; ++i) {
+    WinResult r = send_scalar(h, pid, msgs[i], 0, 0);
+    if (r != kResDone) return r;
+  }
+  return kResDone;
+}
+
+bool poll_size(HWND h, LONG w, LONG hgt, DWORD ms) {
+  const ULONGLONG start = GetTickCount64();
+  for (;;) {
+    Sleep(kRestoreStepMs);
+    LONG cw = 0, ch = 0;
+    if (window_size(h, &cw, &ch) && cw == w && ch == hgt) return true;
+    if (GetTickCount64() - start >= ms) return false;
+  }
+}
+
+// R5: асинхронный ресайз на +1 px по ширине и возврат; развёрнутые и свёрнутые не трогаются.
+WinResult act_r5(WinEntry* e, DWORD pid) {
+  HWND h = e->hwnd;
+  if (IsIconic(h)) return kResIconic;
+  if (IsZoomed(h)) return kResZoomed;
+  const UINT f = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+  DPI_AWARENESS_CONTEXT prev = dpi_enter(h);
+  WinResult res = kResNotRestored;
+  LONG w = 0, hgt = 0;
+  if (!window_size(h, &w, &hgt)) {
+    res = kResError;
+  } else {
+    e->w = w;
+    e->h = hgt;
+    if (!SetWindowPos(h, nullptr, 0, 0, w + 1, hgt, f)) {
+      res = kResError;  // запрос на рост не принят — размер не менялся
+    } else {
+      // Второй асинхронный возврат — только если первый не дошёл за 1000 мс.
+      bool posted = SetWindowPos(h, nullptr, 0, 0, w, hgt, f) != 0;
+      if (posted && poll_size(h, w, hgt, kRestorePollMs)) {
+        res = kResDone;
+      } else if (SetWindowPos(h, nullptr, 0, 0, w, hgt, f) && poll_size(h, w, hgt, kRestorePollMs)) {
+        res = kResDone;
+      }
+    }
+  }
+  dpi_leave(prev);
+  return res == kResDone ? res : gone_or(h, pid, res);
+}
+
+// --- прогон
+
+struct RedrawReport {
+  bool acted;  // механизм выполнялся (не list)
+  bool webkit_checked;
+  bool webkit;
+  bool responds;
+  int listed, targets, done, iconic, zoomed, gone, timeout, not_restored, errors, not_sent;
+  ULONGLONG ms;
+};
+
+void class_ascii(HWND h, wchar_t* out) {
+  wchar_t cls[257];
+  int n = GetClassNameW(h, cls, ARRAYSIZE(cls));
+  if (n <= 0) {
+    out[0] = L'?';
+    out[1] = 0;
+    return;
+  }
+  int i = 0;
+  for (; i < n && i < 64; ++i) out[i] = (cls[i] > 0x20 && cls[i] < 0x7F) ? cls[i] : L'_';
+  out[i] = 0;
+}
+
+void print_window_line(int i, const WinEntry& e) {
+  wchar_t cls[65];
+  class_ascii(e.hwnd, cls);
+  wchar_t size[32];
+  LONG cx = 0, cy = 0;
+  if (client_size(e.hwnd, &cx, &cy)) {
+    wsprintfW(size, L"%ldx%ld", cx, cy);
+  } else {
+    copy_str(size, ARRAYSIZE(size), L"-");
+  }
+  say(L"#%d d=%d class=%s %s %s%s%s%s module=%s %s %s\n", i, e.depth, cls, e.depth == 0 ? L"top" : L"child",
+      (e.flags & kWfVisible) ? L"vis" : L"hid", (e.flags & kWfZoomed) ? L" zoomed" : L"",
+      (e.flags & kWfIconic) ? L" iconic" : L"", (e.flags & kWfLayered) ? L" layered" : L"", module_of(e.hwnd), size,
+      kResNames[e.result]);
+}
+
+// Отвечает ли окно «Конфигуратор» после действий: WM_NULL, 2 с.
+bool target_responds(const Target& t) {
+  HWND h = t.win.match;
+  if (!window_alive(h, t.pid)) return false;
+  DWORD_PTR r = 0;
+  return SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, kRespondTimeoutMs, &r) != 0;
+}
+
+void incomplete(const wchar_t* fmt, ...) {
+  wchar_t msg[1025];
+  va_list ap;
+  va_start(ap, fmt);
+  vformat(msg, fmt, ap);
+  va_end(ap);
+  warn(L"перерисовка не завершена (20): %s\n", msg);
+}
+
+// Цель уже проверена вызывающим. Возвращает kOk, kWinApi (снимок модулей) или kRedrawIncomplete.
+int run_redraw(const Target& t, int mech, int scope, bool list, RedrawReport* rep) {
+  ZeroMemory(rep, sizeof(*rep));
+  g_nmods = 0;
+  ModScan ms = {list, false, nullptr, 0};
+  // Снимок модулей (чтение памяти цели) — только для области webkit и перечня.
+  if (list || scope == kScopeWebkit) {
+    DWORD err = 0;
+    if (!walk_modules(t.pid, collect_mods, &ms, &err)) {
+      return fail(kWinApi, L"снимок модулей pid %lu: ошибка %lu", t.pid, err);
+    }
+    rep->webkit_checked = true;
+    rep->webkit = ms.webkit;
+  }
+
+  snapshot_windows(t.pid);
+  for (int i = 0; i < g_nwins; ++i) {
+    WinEntry& e = g_wins[i];
+    fill_flags(&e, ms);
+    if (in_scope(e, scope)) {
+      e.flags |= kWfTarget;
+      e.result = kResTarget;
+    }
+  }
+
+  bool stop = false;
+  if (mech != kMechList) {
+    rep->acted = true;
+    // R4 в областях all/top: WM_THEMECHANGED всем целям, затем WM_SYSCOLORCHANGE и
+    // WM_SETTINGCHANGE только окнам верхнего уровня; в child/webkit — все три каждому окну.
+    static const UINT kR4All[3] = {WM_THEMECHANGED, WM_SYSCOLORCHANGE, WM_SETTINGCHANGE};
+    const bool r4_split = mech == kMechR4 && (scope == kScopeAll || scope == kScopeTop);
+    const int passes = r4_split ? 2 : 1;
+    const ULONGLONG start = GetTickCount64();
+    for (int pass = 0; pass < passes; ++pass) {
+      for (int i = 0; i < g_nwins; ++i) {
+        WinEntry& e = g_wins[i];
+        if (!(e.flags & kWfTarget)) continue;
+        if (pass == 1 && (e.depth != 0 || e.result != kResDone)) continue;
+        if (stop) {
+          e.result = kResNotSent;
+          continue;
+        }
+        if (GetTickCount64() - start >= kRedrawBudgetMs) {
+          incomplete(L"время перерисовки %lu с исчерпано на окне #%d", kRedrawBudgetMs / 1000, i);
+          stop = true;
+          e.result = kResNotSent;
+          continue;
+        }
+        if (!window_alive(e.hwnd, t.pid)) {
+          e.result = kResGone;
+          continue;
+        }
+        if (e.depth == 0 && IsHungAppWindow(e.hwnd)) {
+          incomplete(L"окно #%d верхнего уровня не отвечает (IsHungAppWindow), дальше ничего не шлю", i);
+          stop = true;
+          e.result = kResNotSent;
+          continue;
+        }
+        WinResult r = kResError;
+        switch (mech) {
+          case kMechR1: r = act_r1(e.hwnd, t.pid); break;
+          case kMechR2: r = act_r2(e.hwnd, t.pid); break;
+          case kMechR3: r = act_size(e.hwnd, t.pid, false); break;
+          case kMechR3x: r = act_size(e.hwnd, t.pid, true); break;
+          case kMechR4:
+            if (!r4_split) {
+              r = act_msgs(e.hwnd, t.pid, kR4All, 3);
+            } else if (pass == 0) {
+              r = act_msgs(e.hwnd, t.pid, kR4All, 1);
+            } else {
+              r = act_msgs(e.hwnd, t.pid, kR4All + 1, 2);
+            }
+            break;
+          case kMechR5: r = act_r5(&e, t.pid); break;
+        }
+        e.result = r;
+        if (r == kResTimeout) {
+          incomplete(L"таймаут %lu мс у окна #%d, дальше ничего не шлю", kMsgTimeoutMs, i);
+          stop = true;
+        }
+      }
+    }
+    rep->responds = target_responds(t);
+    // R5: асинхронные запросы могли дойти после опроса — итоговая сверка размера.
+    if (mech == kMechR5) {
+      const ULONGLONG s = GetTickCount64();
+      for (int i = 0; i < g_nwins; ++i) {
+        WinEntry& e = g_wins[i];
+        if (e.result != kResDone) continue;
+        DPI_AWARENESS_CONTEXT prev = dpi_enter(e.hwnd);
+        LONG w = 0, hgt = 0;
+        bool back = window_size(e.hwnd, &w, &hgt) && w == e.w && hgt == e.h;
+        while (!back && GetTickCount64() - s < kRestorePollMs) {
+          Sleep(kRestoreStepMs);
+          back = window_size(e.hwnd, &w, &hgt) && w == e.w && hgt == e.h;
+        }
+        dpi_leave(prev);
+        if (!back) e.result = gone_or(e.hwnd, t.pid, kResNotRestored);
+      }
+    }
+    rep->ms = GetTickCount64() - start;
+  }
+
+  rep->listed = g_nwins;
+  for (int i = 0; i < g_nwins; ++i) {
+    const WinEntry& e = g_wins[i];
+    if (e.flags & kWfTarget) ++rep->targets;
+    switch (e.result) {
+      case kResDone: ++rep->done; break;
+      case kResIconic: ++rep->iconic; break;
+      case kResZoomed: ++rep->zoomed; break;
+      case kResGone: ++rep->gone; break;
+      case kResTimeout: ++rep->timeout; break;
+      case kResNotRestored: ++rep->not_restored; break;
+      case kResError: ++rep->errors; break;
+      case kResNotSent: ++rep->not_sent; break;
+      default: break;
+    }
+  }
+  if (list) {
+    for (int i = 0; i < g_nwins; ++i) print_window_line(i, g_wins[i]);
+  }
+
+  bool ok = true;
+  if (g_wins_overflow) {
+    incomplete(L"в перечне больше %d окон, обработаны первые %d", kMaxWins, kMaxWins);
+    ok = false;
+  }
+  if (rep->acted) {
+    if (stop) {
+      if (rep->not_sent > 0) incomplete(L"не отправлено окнам: %d", rep->not_sent);
+      ok = false;
+    }
+    if (rep->not_restored > 0) {
+      incomplete(L"окон не вернулось к исходному размеру: %d", rep->not_restored);
+      ok = false;
+    }
+    if (rep->errors > 0) {
+      incomplete(L"ошибок WinAPI: %d", rep->errors);
+      ok = false;
+    }
+    if (!rep->responds) {
+      incomplete(L"окно «Конфигуратор» pid %lu не ответило на WM_NULL за %lu с", t.pid, kRespondTimeoutMs / 1000);
+      ok = false;
+    }
+  }
+  return ok ? kOk : kRedrawIncomplete;
+}
+
+const wchar_t* webkit_text(const RedrawReport& r) {
+  if (!r.webkit_checked) return L"не проверялся";
+  return r.webkit ? L"есть" : L"нет";
+}
+
+// После load/unload (умолчание по замеру M5): R1 (область all), затем R4 (область webkit;
+// снимок модулей — после R1) или ничего при --no-redraw. R4 только окнам WebKit: grphcs он
+// не перерисовывает, а WebKit не перерисовывает страницу на R1. Нет WebKit.dll — R4 пропущен,
+// это не ошибка. R1 не завершён — R4 не шлётся. Любой незавершённый шаг (в т.ч. ошибка снимка
+// модулей) — код 20: основная операция уже выполнена. text — хвост строки итога.
+int redraw_after(const Target& t, bool do_redraw, wchar_t* text, size_t cap) {
+  if (!do_redraw) {
+    copy_str(text, cap, L"перерисовка: нет");
+    return kOk;
+  }
+  RedrawReport rep;
+  int rc = run_redraw(t, kMechR1, kScopeAll, false, &rep);
+  wchar_t buf[96];
+  if (rc != kOk) {
+    wsprintfW(buf, L"перерисовано окон: %d (R1), R4 webkit: не выполнялась", rep.done);
+    copy_str(text, cap, buf);
+    return kRedrawIncomplete;
+  }
+  const int r1_done = rep.done;
+  rc = run_redraw(t, kMechR4, kScopeWebkit, false, &rep);
+  if (rc == kWinApi) {
+    wsprintfW(buf, L"перерисовано окон: %d (R1), R4 webkit: снимок модулей не снят", r1_done);
+  } else if (!rep.webkit) {
+    wsprintfW(buf, L"перерисовано окон: %d (R1), WebKit.dll: нет", r1_done);
+  } else {
+    wsprintfW(buf, L"перерисовано окон: %d (R1) + %d (R4 webkit)", r1_done, rep.done);
+  }
+  copy_str(text, cap, buf);
+  return rc == kOk ? kOk : kRedrawIncomplete;
+}
+
+// redraw: проверки цели, битности и возраста процесса ≥ 25 с (без наблюдения), блокировка
+// операции. Процесс открыт только PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE; DLL не нужна,
+// работает без темы, с темой и с probe.
+int cmd_redraw(int mech, int scope, bool list, DWORD want) {
+  Target t;
+  int rc = select_target(want, &t);
+  if (rc != kOk) return rc;
+  rc = check_bitness(t);
+  if (rc == kOk && process_age_ms(t.created) < kSettleMs) {
+    rc = fail(kNotSettled, L"возраст pid %lu меньше %lu с", t.pid, kSettleMs / 1000);
+  }
+  HANDLE op = nullptr;
+  if (rc == kOk) rc = acquire_op_lock(t.pid, &op);
+  if (rc == kOk && WaitForSingleObject(t.query, 0) == WAIT_OBJECT_0) {
+    rc = fail(kNoTarget, L"pid %lu завершился", t.pid);
+  }
+  if (rc == kOk) {
+    RedrawReport rep;
+    rc = run_redraw(t, mech, scope, list, &rep);
+    if (rc != kWinApi) {
+      if (!rep.acted) {
+        say(L"перечень (область %s): окон в перечне %d, целей %d; WebKit.dll: %s\n", kScopeNames[scope], rep.listed,
+            rep.targets, webkit_text(rep));
+      } else {
+        say(L"перерисовка %s (область %s): окон в перечне %d, целей %d, выполнено %d, пропущено: свёрнуто %d, "
+            L"развёрнуто %d, исчезло %d; таймаут %d, не возвращено %d, ошибок %d; WebKit.dll: %s; отвечает: %s; "
+            L"%lu мс\n",
+            kMechNames[mech], kScopeNames[scope], rep.listed, rep.targets, rep.done, rep.iconic, rep.zoomed, rep.gone,
+            rep.timeout, rep.not_restored, rep.errors, webkit_text(rep), rep.responds ? L"да" : L"нет",
+            static_cast<unsigned long>(rep.ms));
+      }
+    }
+  }
+  release_op_lock(&op);
+  close_target(&t);
+  return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,7 +1680,7 @@ void report_theme_start(HANDLE proc, Kind kind, const DllImage& dll, BYTE* base)
 // ---------------------------------------------------------------------------
 // Загрузка
 
-int start_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll) {
+int start_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll, bool do_redraw) {
   DWORD err = 0, code = 0;
   void* load_fn = nullptr;
   if (!remote_kernel_proc(t.pid, "LoadLibraryW", &load_fn, &err)) {
@@ -1134,12 +1749,14 @@ int start_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll) {
       warn(L"предупреждение: счётчики темы не прочитаны (DtThemeStats не прошёл проверку)\n");
     }
   }
-  int n = redraw(t.pid);
-  say(L"%s загружена в pid %lu, перерисовано окон: %d\n", kKindText[kind], t.pid, n);
-  return kOk;
+  wchar_t rtext[96];
+  int rc = redraw_after(t, do_redraw, rtext, ARRAYSIZE(rtext));
+  say(L"%s загружена в pid %lu, %s\n", kKindText[kind], t.pid, rtext);
+  if (rc != kOk) warn(L"%s загружена и активна; перерисовка не завершена (код %d)\n", kKindText[kind], rc);
+  return rc;
 }
 
-int load_with_dll(const Target& t, Kind kind, const DllImage& dll) {
+int load_with_dll(const Target& t, Kind kind, const DllImage& dll, bool do_redraw) {
   int rc = check_not_loaded(t);
   if (rc != kOk) return rc;
   rc = observe(t);
@@ -1149,12 +1766,12 @@ int load_with_dll(const Target& t, Kind kind, const DllImage& dll) {
   HANDLE proc = nullptr;
   rc = open_for_write(t, &proc);
   if (rc != kOk) return rc;
-  rc = start_in(proc, t, kind, dll);
+  rc = start_in(proc, t, kind, dll, do_redraw);
   CloseHandle(proc);
   return rc;
 }
 
-int cmd_load(Kind kind, DWORD want) {
+int cmd_load(Kind kind, DWORD want, bool do_redraw) {
   Target t;
   int rc = select_target(want, &t);
   if (rc != kOk) return rc;
@@ -1167,7 +1784,7 @@ int cmd_load(Kind kind, DWORD want) {
     if (ds != kDllOk) {
       rc = fail(kBadDll, L"%s: %s", kDllNames[kind][kArchIndex], dll_status_text(ds));
     } else {
-      rc = load_with_dll(t, kind, dll);
+      rc = load_with_dll(t, kind, dll, do_redraw);
       close_dll(&dll);
     }
   }
@@ -1179,7 +1796,7 @@ int cmd_load(Kind kind, DWORD want) {
 // ---------------------------------------------------------------------------
 // Выгрузка: только свой модуль. DtStop (5 с) → FreeLibrary → проверка → перерисовка.
 
-int stop_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll, BYTE* base) {
+int stop_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll, BYTE* base, bool do_redraw) {
   DWORD code = 0, err = 0;
   CallResult r = remote_call(proc, base + dll.rva_stop, nullptr, kStopTimeoutMs, &code, &err);
   if (r == kCallTimeout) {
@@ -1199,12 +1816,14 @@ int stop_in(HANDLE proc, const Target& t, Kind kind, const DllImage& dll, BYTE* 
   }
   int rc = free_module(proc, t.pid, kind, dll, base);
   if (rc != kOk) return rc;
-  int n = redraw(t.pid);
-  say(L"%s выгружена из pid %lu, перерисовано окон: %d\n", kKindText[kind], t.pid, n);
-  return kOk;
+  wchar_t rtext[96];
+  rc = redraw_after(t, do_redraw, rtext, ARRAYSIZE(rtext));
+  say(L"%s выгружена из pid %lu, %s\n", kKindText[kind], t.pid, rtext);
+  if (rc != kOk) warn(L"%s выгружена; перерисовка не завершена (код %d)\n", kKindText[kind], rc);
+  return rc;
 }
 
-int unload_with_dll(const Target& t, Kind kind, const DllImage& dll) {
+int unload_with_dll(const Target& t, Kind kind, const DllImage& dll, bool do_redraw) {
   DWORD err = 0;
   OurModules m;
   if (!scan_our_modules(t.pid, kind == kTheme ? dll.path : nullptr, kind == kProbe ? dll.path : nullptr, &m, &err)) {
@@ -1227,12 +1846,12 @@ int unload_with_dll(const Target& t, Kind kind, const DllImage& dll) {
   HANDLE proc = nullptr;
   int rc = open_for_write(t, &proc);
   if (rc != kOk) return rc;
-  rc = stop_in(proc, t, kind, dll, m.base[kind]);
+  rc = stop_in(proc, t, kind, dll, m.base[kind], do_redraw);
   CloseHandle(proc);
   return rc;
 }
 
-int cmd_unload(Kind kind, DWORD want) {
+int cmd_unload(Kind kind, DWORD want, bool do_redraw) {
   Target t;
   int rc = select_target(want, &t);
   if (rc != kOk) return rc;
@@ -1245,7 +1864,7 @@ int cmd_unload(Kind kind, DWORD want) {
     if (ds != kDllOk) {
       rc = fail(kBadDll, L"%s: %s (нужен для RVA DtStop)", kDllNames[kind][kArchIndex], dll_status_text(ds));
     } else {
-      rc = unload_with_dll(t, kind, dll);
+      rc = unload_with_dll(t, kind, dll, do_redraw);
       close_dll(&dll);
     }
   }
@@ -2024,19 +2643,74 @@ int cmd_status(DWORD want) {
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) return usage();
   DWORD pid = 0;
+  const wchar_t* pos = nullptr;    // механизм redraw
+  const wchar_t* scope = nullptr;  // --scope redraw
+  bool list = false, no_redraw = false;
   for (int i = 2; i < argc; ++i) {
-    if (eq(argv[i], L"--pid") && pid == 0 && i + 1 < argc && parse_pid(argv[i + 1], &pid)) {
+    const wchar_t* a = argv[i];
+    if (eq(a, L"--pid") && pid == 0 && i + 1 < argc && parse_pid(argv[i + 1], &pid)) {
       ++i;
       continue;
     }
-    warn(L"неверный аргумент: %s\n", argv[i]);
+    if (eq(a, L"--scope") && scope == nullptr && i + 1 < argc) {
+      scope = argv[++i];
+      continue;
+    }
+    if (eq(a, L"--list") && !list) {
+      list = true;
+      continue;
+    }
+    if (eq(a, L"--no-redraw") && !no_redraw) {
+      no_redraw = true;
+      continue;
+    }
+    if (pos == nullptr && a[0] != L'-') {
+      pos = a;
+      continue;
+    }
+    warn(L"неверный аргумент: %s\n", a);
     return usage();
   }
   const wchar_t* cmd = argv[1];
-  if (eq(cmd, L"load")) return cmd_load(kTheme, pid);
-  if (eq(cmd, L"unload")) return cmd_unload(kTheme, pid);
-  if (eq(cmd, L"probe-load")) return cmd_load(kProbe, pid);
-  if (eq(cmd, L"probe-unload")) return cmd_unload(kProbe, pid);
+  const bool is_redraw = eq(cmd, L"redraw");
+  if (!is_redraw && (pos != nullptr || scope != nullptr || list)) {
+    warn(L"механизм, --scope и --list — только у redraw\n");
+    return usage();
+  }
+  if (no_redraw && !eq(cmd, L"load") && !eq(cmd, L"unload")) {
+    warn(L"--no-redraw — только у load и unload\n");
+    return usage();
+  }
+  if (is_redraw) {
+    int mech = -1;
+    for (int m = 0; m < kMechCount && pos != nullptr; ++m) {
+      if (ieq(pos, kMechNames[m])) mech = m;
+    }
+    if (mech < 0) {
+      warn(L"redraw: нужен механизм list, R1, R2, R3, R3x, R4 или R5\n");
+      return usage();
+    }
+    int sc = kMechScope[mech];
+    if (scope != nullptr) {
+      sc = -1;
+      for (int s = 0; s < kScopeCount; ++s) {
+        if (eq(scope, kScopeNames[s])) sc = s;
+      }
+      if (sc < 0) {
+        warn(L"redraw: область all, top, child или webkit\n");
+        return usage();
+      }
+    }
+    if (mech == kMechR5 && sc == kScopeAll) {
+      warn(L"redraw: R5 с областью all не допускается\n");
+      return usage();
+    }
+    return cmd_redraw(mech, sc, list || mech == kMechList, pid);
+  }
+  if (eq(cmd, L"load")) return cmd_load(kTheme, pid, !no_redraw);
+  if (eq(cmd, L"unload")) return cmd_unload(kTheme, pid, !no_redraw);
+  if (eq(cmd, L"probe-load")) return cmd_load(kProbe, pid, true);
+  if (eq(cmd, L"probe-unload")) return cmd_unload(kProbe, pid, true);
   if (eq(cmd, L"status")) return cmd_status(pid);
   if (eq(cmd, L"probe-dump")) return cmd_dump(pid);
   if (eq(cmd, L"theme-stats")) return cmd_theme_stats(pid);
