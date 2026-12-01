@@ -69,7 +69,7 @@ call :linkdll theme cfgdark_theme_%ARCH% "%ROOT%\theme\theme.def" "%OBJ%\core.li
 call :compile probe "%ROOT%\probe\*.cpp" || goto fail
 call :linkdll probe cfgdark_probe_%ARCH% "%ROOT%\probe\probe.def" "%OBJ%\core.lib %OBJ%\patch.lib %SYSLIBS%" || goto fail
 call :compile loader "%ROOT%\loader\*.cpp" || goto fail
-call :linkexe loader cfgdark_%ARCH% "kernel32.lib user32.lib" || goto fail
+call :linkexe loader cfgdark_%ARCH% "%OBJ%\core.lib kernel32.lib user32.lib" || goto fail
 
 rem --- тестовые модули: поставщик, потребитель с delay-load, поздний модуль -
 call :compile testlib "%ROOT%\tests\lib\testlib.cpp" || goto fail

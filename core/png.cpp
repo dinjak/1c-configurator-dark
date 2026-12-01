@@ -482,6 +482,130 @@ void rgba_to_argb32_premul(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t
   }
 }
 
+void argb32_premul_to_rgba(const uint32_t* argb, uint32_t w, uint32_t h, uint8_t* rgba) {
+  size_t n = static_cast<size_t>(w) * h;
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t v = argb[i];
+    uint32_t a = v >> 24;
+    uint8_t* o = rgba + i * 4;
+    if (a == 0) {
+      o[0] = o[1] = o[2] = o[3] = 0;
+      continue;
+    }
+    for (int k = 0; k < 3; ++k) {
+      uint32_t c = (v >> (16 - 8 * k)) & 0xFF;
+      c = (c * 255 + a / 2) / a;
+      o[k] = static_cast<uint8_t>(c > 255 ? 255 : c);
+    }
+    o[3] = static_cast<uint8_t>(a);
+  }
+}
+
+namespace {
+
+const uint32_t kStoredMax = 65535;
+
+void put_be32(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 24);
+  p[1] = static_cast<uint8_t>(v >> 16);
+  p[2] = static_cast<uint8_t>(v >> 8);
+  p[3] = static_cast<uint8_t>(v);
+}
+
+}  // namespace
+
+size_t encode_bound(uint32_t w, uint32_t h) {
+  if (w == 0 || h == 0) return 0;
+  const uint64_t raw = (4ull * w + 1) * h;  // w, h < 2^32: без переполнения
+  const uint64_t blocks = (raw + kStoredMax - 1) / kStoredMax;
+  const uint64_t n = raw + 5 * blocks + 64;
+  if (n > 0x7FFFFFFFull || n > static_cast<uint64_t>(static_cast<size_t>(-1))) return 0;
+  return static_cast<size_t>(n);
+}
+
+Error encode_rgba_stored(const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* out, size_t cap, size_t* len) {
+  *len = 0;
+  if (w == 0 || h == 0) return kErrDimensions;
+  const size_t bound = encode_bound(w, h);
+  if (bound == 0) return kErrTooLarge;
+  if (out == nullptr || rgba == nullptr || cap < bound) return kErrDataSize;
+  const size_t row = static_cast<size_t>(w) * 4;
+  const size_t raw = (row + 1) * h;
+
+  static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  size_t pos = 0;
+  memcpy(out, kSig, 8);
+  pos = 8;
+
+  // IHDR
+  put_be32(out + pos, 13);
+  memcpy(out + pos + 4, "IHDR", 4);
+  put_be32(out + pos + 8, w);
+  put_be32(out + pos + 12, h);
+  out[pos + 16] = 8;  // глубина
+  out[pos + 17] = 6;  // RGBA
+  out[pos + 18] = 0;  // deflate
+  out[pos + 19] = 0;  // фильтр
+  out[pos + 20] = 0;  // без чересстрочности
+  put_be32(out + pos + 21, crc32(out + pos + 4, 17));
+  pos += 25;
+
+  // IDAT: zlib 78 01, stored-блоки по строкам «байт фильтра 0 + 4w байт».
+  const size_t idat = pos;
+  pos += 8;
+  out[pos++] = 0x78;
+  out[pos++] = 0x01;
+  uint32_t adler = 1;
+  size_t left = raw;
+  uint32_t y = 0;
+  size_t col = 0;  // 0 — байт фильтра, иначе 1 + смещение в строке
+  while (left > 0) {
+    const uint32_t n = left > kStoredMax ? kStoredMax : static_cast<uint32_t>(left);
+    left -= n;
+    out[pos++] = left == 0 ? 1 : 0;
+    out[pos++] = static_cast<uint8_t>(n);
+    out[pos++] = static_cast<uint8_t>(n >> 8);
+    out[pos++] = static_cast<uint8_t>(~n);
+    out[pos++] = static_cast<uint8_t>(~n >> 8);
+    const size_t start = pos;
+    uint32_t todo = n;
+    while (todo > 0) {
+      if (col == 0) {
+        out[pos++] = 0;
+        col = 1;
+        --todo;
+        continue;
+      }
+      size_t take = row - (col - 1);
+      if (take > todo) take = todo;
+      memcpy(out + pos, rgba + static_cast<size_t>(y) * row + (col - 1), take);
+      pos += take;
+      todo -= static_cast<uint32_t>(take);
+      col += take;
+      if (col == row + 1) {
+        col = 0;
+        ++y;
+      }
+    }
+    adler = adler32(out + start, n, adler);
+  }
+  put_be32(out + pos, adler);
+  pos += 4;
+  const uint32_t idat_len = static_cast<uint32_t>(pos - idat - 8);
+  put_be32(out + idat, idat_len);
+  memcpy(out + idat + 4, "IDAT", 4);
+  put_be32(out + pos, crc32(out + idat + 4, static_cast<size_t>(idat_len) + 4));
+  pos += 4;
+
+  // IEND
+  put_be32(out + pos, 0);
+  memcpy(out + pos + 4, "IEND", 4);
+  put_be32(out + pos + 8, crc32(out + pos + 4, 4));
+  pos += 12;
+  *len = pos;
+  return kOk;
+}
+
 const char* error_name(Error e) {
   switch (e) {
     case kOk: return "ok";

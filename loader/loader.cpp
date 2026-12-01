@@ -9,12 +9,18 @@
 // probe-dump вызывает DtDump probe и печатает снимок DtSnapshot как JSON в stdout.
 // theme-stats читает экспорт темы DtThemeStats ReadProcessMemory, без удалённого потока.
 // redraw (M5) перерисовывает окна цели механизмом R1–R5/R3x без DLL и без записи в процесс.
+// probe-surface (v3) копирует пиксели одной поверхности по хешу (DtCaptureArm/DtCapture) в PNG,
+// только для справки: файл — по пути пользователя, не в каталоге загрузчика.
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "core/dtstart.h"
+#include "core/hash.h"
+#include "core/png.h"
+#include "loader/surface_check.h"
 #include "probe/snapshot.h"
 #include "theme/stats.h"
 
@@ -39,6 +45,7 @@ enum : int {
   kDumpFailed = 18,  // probe-dump / theme-stats: данные не получены или не прошли проверку
   kStartKept = 19,  // DtStart не завершён, модуль оставлен в процессе
   kRedrawIncomplete = 20,  // основная операция выполнена, перерисовка не завершена
+  kSurfaceMissing = 21,    // probe-surface: поверхность не встретилась за --wait или больше захвата
 };
 
 #if defined(_M_X64)
@@ -147,12 +154,16 @@ const wchar_t kUsageText[] =
     L"  probe-load    загрузить диагностическую DLL\n"
     L"  probe-dump    снять данные probe: JSON в stdout, счётчики эпохи обнуляются\n"
     L"  probe-unload  выгрузить probe\n"
+    L"  probe-surface <hash16> --out X:\\путь\\файл.png [--wait С] [--no-redraw]\n"
+    L"                пиксели поверхности вне 8…48 с этим хешем (из ext_surfaces) в новый\n"
+    L"                PNG, только для справки; R1 (all), ожидание до С с (по умолчанию 10,\n"
+    L"                максимум 120); файл не в каталоге загрузчика; только x64\n"
     L"  theme-stats   счётчики темы: JSON в stdout, только чтение памяти\n"
     L"  redraw <list|R1|R2|R3|R3x|R4|R5> [--scope all|top|child|webkit] [--list]\n"
     L"                перерисовать окна цели, без DLL и записи в процесс; list — только\n"
     L"                перечень окон; область по умолчанию: R1, R2, R4 — all, R3 — top,\n"
     L"                R3x, R5 — webkit; --list — строка на окно (без заголовков)\n"
-    L"  --no-redraw   load/unload без перерисовки (ни R1, ни R4)\n"
+    L"  --no-redraw   load/unload без перерисовки (ни R1, ни R4), probe-surface без R1\n"
     L"  --pid N       выбрать процесс; все проверки цели остаются\n"
     L"\n"
     L"Цель — 1cv8.exe с видимым окном «Конфигуратор». Перед загрузкой загрузчик\n"
@@ -163,10 +174,12 @@ const wchar_t kUsageText[] =
     L"12 DtStart вернул ошибку (DLL выгружена), 13 не загружено, 14 DtStop, 15 модуль остался,\n"
     L"16 чужой модуль, 17 над pid уже идёт операция другого загрузчика,\n"
     L"18 probe-dump: DtDump не завершился за 5 с, вернул ошибку или снимок не прошёл проверку;\n"
-    L"   theme-stats: счётчики темы не прошли проверку,\n"
+    L"   theme-stats: счётчики темы не прошли проверку; probe-surface: DtCaptureArm вернул\n"
+    L"   ошибку, заголовок или хеш копии не прошли проверку,\n"
     L"19 DtStart не завершён, модуль оставлен в процессе (выгрузка — unload / probe-unload),\n"
     L"20 перерисовка не завершена (таймаут, не отвечает, окно не вернулось, переполнение\n"
-    L"   перечня); основная операция load/unload выполнена, причина в stderr.\n";
+    L"   перечня); основная операция load/unload выполнена, причина в stderr,\n"
+    L"21 probe-surface: поверхность не встретилась за --wait или больше захвата.\n";
 
 int usage() {
   write_text(STD_OUTPUT_HANDLE, kUsageText);
@@ -555,6 +568,7 @@ enum DllStatus {
   kDllNoExport,
   kDllNoProbeExport,
   kDllNoThemeExport,
+  kDllNoCaptureExport,
 };
 
 const wchar_t* dll_status_text(DllStatus s) {
@@ -571,6 +585,7 @@ const wchar_t* dll_status_text(DllStatus s) {
     case kDllNoExport: return L"нет экспортов DtStart/DtStop";
     case kDllNoProbeExport: return L"нет экспортов probe DtDump/DtSnapshot";
     case kDllNoThemeExport: return L"нет экспорта темы DtThemeStats";
+    case kDllNoCaptureExport: return L"нет экспортов probe DtCaptureArm/DtCapture (probe до v3)";
   }
   return L"?";
 }
@@ -583,6 +598,8 @@ struct DllImage {
   DWORD rva_dump;      // только probe
   DWORD rva_snapshot;  // только probe: DtSnapshot (DATA)
   DWORD rva_stats;     // только тема: DtThemeStats (DATA)
+  DWORD rva_cap_arm;   // только probe: DtCaptureArm (нужен только probe-surface)
+  DWORD rva_capture;   // только probe: DtCapture (DATA, нужен только probe-surface)
   DWORD time_stamp;
   DWORD size_of_image;
 };
@@ -625,12 +642,13 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
   const DWORD* names = reinterpret_cast<const DWORD*>(v.data + off_name);
   const WORD* ords = reinterpret_cast<const WORD*>(v.data + off_ord);
 
-  DWORD rva_start = 0, rva_stop = 0, rva_dump = 0, rva_snapshot = 0, rva_stats = 0;
+  DWORD rva_start = 0, rva_stop = 0, rva_dump = 0, rva_snapshot = 0, rva_stats = 0, rva_cap_arm = 0, rva_capture = 0;
   for (DWORD i = 0; i < nname; ++i) {
     DWORD name_off = 0;
     if (!rva_to_off(v, s, names[i], 1, &name_off, nullptr)) return kDllBad;
     DWORD* slot = nullptr;
     bool data = false;
+    DWORD need = 0;  // размер данных DATA-экспорта
     if (ascii_eq(v, name_off, "DtStart")) {
       slot = &rva_start;
     } else if (ascii_eq(v, name_off, "DtStop")) {
@@ -640,9 +658,17 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
     } else if (kind == kProbe && ascii_eq(v, name_off, "DtSnapshot")) {
       slot = &rva_snapshot;
       data = true;
+      need = static_cast<DWORD>(sizeof(dt::snap::ProbeSnapshot));
+    } else if (kind == kProbe && ascii_eq(v, name_off, "DtCaptureArm")) {
+      slot = &rva_cap_arm;
+    } else if (kind == kProbe && ascii_eq(v, name_off, "DtCapture")) {
+      slot = &rva_capture;
+      data = true;
+      need = static_cast<DWORD>(sizeof(dt::snap::Capture));
     } else if (kind == kTheme && ascii_eq(v, name_off, "DtThemeStats")) {
       slot = &rva_stats;
       data = true;
+      need = static_cast<DWORD>(sizeof(dt::tstat::ThemeStats));
     } else {
       continue;
     }
@@ -651,10 +677,8 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
     if (fr == 0 || fr >= oh.SizeOfImage) return kDllBad;
     if (fr >= ed.VirtualAddress && fr - ed.VirtualAddress < ed.Size) return kDllBad;  // форвардер
     if (data) {
-      // Снимок probe или счётчики темы: целиком в образе, в неисполняемой секции с записью.
+      // Снимок или захват probe, счётчики темы: целиком в образе, в неисполняемой секции с записью.
       DWORD chars = 0;
-      const DWORD need = static_cast<DWORD>(kind == kProbe ? sizeof(dt::snap::ProbeSnapshot)
-                                                           : sizeof(dt::tstat::ThemeStats));
       if (need > oh.SizeOfImage - fr || !rva_section(s, fr, need, &chars) || (chars & IMAGE_SCN_MEM_EXECUTE) ||
           !(chars & IMAGE_SCN_MEM_WRITE)) {
         return kDllBad;
@@ -673,6 +697,8 @@ DllStatus parse_dll(Kind kind, const FileView& v, DllImage* out) {
   out->rva_dump = rva_dump;
   out->rva_snapshot = rva_snapshot;
   out->rva_stats = rva_stats;
+  out->rva_cap_arm = rva_cap_arm;
+  out->rva_capture = rva_capture;
   out->time_stamp = fh.TimeDateStamp;
   out->size_of_image = oh.SizeOfImage;
   return kDllOk;
@@ -1979,7 +2005,7 @@ bool snapshot_valid(dt::snap::ProbeSnapshot* s) {
     return false;
   }
   if (s->nsurfaces > kSurfaces || s->ncolors > kColors || s->nalpha > kAlpha || s->nnames > kNames ||
-      s->nfills > kFills) {
+      s->nfills > kFills || s->next > kExt || s->nsizes > kSizes) {
     return false;
   }
   for (uint32_t i = 0; i < kNames; ++i) s->names[i][kNameLen - 1] = 0;
@@ -2123,6 +2149,47 @@ void print_snapshot(const dt::snap::ProbeSnapshot& s) {
     jkey(&f, "caller");
     jcaller(s, o.caller);
     jkv(&f, "calls", o.calls);
+    jkv(&f, "first_ms", o.first_ms);
+    jput(L'}');
+  }
+  jput(L']');
+  jraw(L"\n");
+
+  // v3: поверхности вне 8…48 — с хешем и только размер.
+  jkey(&top, "ext_surfaces");
+  jput(L'[');
+  for (uint32_t i = 0; i < s.next; ++i) {
+    const SnapExt& o = s.ext[i];
+    if (i != 0) jraw(L",\n");
+    f = true;
+    jput(L'{');
+    jkey(&f, "hash");
+    jhex64(o.hash);
+    jkv(&f, "w", o.w);
+    jkv(&f, "h", o.h);
+    jkv(&f, "fmt", o.fmt);
+    jkey(&f, "caller");
+    jcaller(s, o.caller);
+    jkv(&f, "hits", o.hits);
+    jkv(&f, "first_ms", o.first_ms);
+    jput(L'}');
+  }
+  jput(L']');
+  jraw(L"\n");
+
+  jkey(&top, "sizes");
+  jput(L'[');
+  for (uint32_t i = 0; i < s.nsizes; ++i) {
+    const SnapSize& o = s.sizes[i];
+    if (i != 0) jraw(L",\n");
+    f = true;
+    jput(L'{');
+    jkv(&f, "w", o.w);
+    jkv(&f, "h", o.h);
+    jkv(&f, "fmt", o.fmt);
+    jkey(&f, "caller");
+    jcaller(s, o.caller);
+    jkv(&f, "hits", o.hits);
     jkv(&f, "first_ms", o.first_ms);
     jput(L'}');
   }
@@ -2317,6 +2384,337 @@ int cmd_dump(DWORD want) {
                 dll_status_text(ds));
     } else {
       rc = dump_with_dll(t, dll);
+      close_dll(&dll);
+    }
+  }
+  release_op_lock(&op);
+  close_target(&t);
+  return rc;
+}
+
+// ---------------------------------------------------------------------------
+// probe-surface (v3): пиксели одной поверхности по хешу → PNG, только для справки.
+// Проверки цели, битности, блокировка и сверка заголовка модуля — как у probe-dump, без 25 с.
+// DtCaptureArm(hash) (5 с) → R1 all (без R4; --no-redraw — без неё) → опрос DtCapture раз в
+// 100 мс до --wait → заголовок → ReadProcessMemory ровно w*h*4 → пересчёт хеша → DtCaptureArm(0)
+// на любом исходе после успешного запроса → премультипликация снята → PNG → CREATE_NEW.
+// Вне хука поверхность 1С не читается: копию в DtCapture делает сам хук.
+
+const DWORD kArmTimeoutMs = 5000;
+const DWORD kCapPollMs = 100;
+const DWORD kCapWaitDefaultS = 10;
+const DWORD kCapWaitMaxS = 120;
+const SIZE_T kCapHeaderBytes = offsetof(dt::snap::Capture, pixels);
+
+const wchar_t* out_path_text(dt::surf::OutPath e) {
+  using namespace dt::surf;
+  switch (e) {
+    case kPathOk: return L"ok";
+    case kPathEmpty: return L"пустой путь";
+    case kPathTooLong: return L"путь не короче MAX_PATH";
+    case kPathNotAbsolute: return L"нужен абсолютный локальный путь «X:\\…» (без \\\\?\\ и UNC)";
+    case kPathBadChar: return L"недопустимый символ (управляющие, /, *, ?, \", <, >, |)";
+    case kPathStream: return L"«:» после буквы диска (альтернативный поток) не допускается";
+    case kPathComponent: return L"пустой компонент, «.», «..» или имя на точку/пробел";
+    case kPathDevice: return L"имя устройства Windows";
+    case kPathSuffix: return L"имя файла должно оканчиваться на .png";
+    case kPathUnderLoader: return L"каталог загрузчика и его подкаталоги не допускаются";
+  }
+  return L"?";
+}
+
+// Каталог загрузчика после разрешения ссылок, «X:\…\» с завершающим «\».
+bool loader_dir(wchar_t* out) {
+  wchar_t exe[MAX_PATH];
+  DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return false;
+  HANDLE eh = CreateFileW(exe, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (eh == INVALID_HANDLE_VALUE) return false;
+  bool ok = final_path(eh, out);
+  CloseHandle(eh);
+  if (!ok) return false;
+  *const_cast<wchar_t*>(base_name(out)) = 0;
+  return true;
+}
+
+// Реальный путь (каталог с «\» в конце) лежит под dir; регистр не учитывается.
+bool real_under(const wchar_t* real, const wchar_t* dir) {
+  int rl = lstrlenW(real), dl = lstrlenW(dir);
+  return dl > 0 && rl >= dl && CompareStringOrdinal(real, dl, dir, dl, TRUE) == CSTR_EQUAL;
+}
+
+// Реальный путь по описателю — каталог с «\» в конце (для файла — его каталог).
+bool real_dir_of(HANDLE h, bool is_file, wchar_t* out) {
+  if (!final_path(h, out)) return false;
+  if (is_file) {
+    *const_cast<wchar_t*>(base_name(out)) = 0;
+    return true;
+  }
+  int n = lstrlenW(out);
+  if (n > 0 && out[n - 1] != L'\\') {
+    if (n + 1 >= MAX_PATH) return false;
+    out[n] = L'\\';
+    out[n + 1] = 0;
+  }
+  return true;
+}
+
+// --out до любых действий над процессом: синтаксис (чистая проверка), родительский каталог
+// существует и по реальному пути не под каталогом загрузчика, файла ещё нет.
+int check_out_file(const wchar_t* out) {
+  wchar_t dir[MAX_PATH];
+  if (!loader_dir(dir)) return fail(kWinApi, L"путь загрузчика не разобран (не локальный диск или длиннее MAX_PATH)");
+  dt::surf::OutPath pc = dt::surf::check_out_path(out, dir);
+  if (pc != dt::surf::kPathOk) return fail(kUsage, L"--out: %s", out_path_text(pc));
+  wchar_t parent[MAX_PATH];
+  if (!copy_str(parent, MAX_PATH, out)) return fail(kUsage, L"--out: %s", out_path_text(dt::surf::kPathTooLong));
+  *const_cast<wchar_t*>(base_name(parent)) = 0;
+  DWORD attr = GetFileAttributesW(parent);
+  if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    return fail(kUsage, L"--out: родительского каталога нет");
+  }
+  HANDLE dh = CreateFileW(parent, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (dh == INVALID_HANDLE_VALUE) return fail(kUsage, L"--out: каталог не открыт (ошибка %lu)", GetLastError());
+  wchar_t real[MAX_PATH];
+  bool ok = real_dir_of(dh, false, real);
+  CloseHandle(dh);
+  if (!ok) return fail(kUsage, L"--out: каталог не на локальном диске «X:\\» или путь длиннее MAX_PATH");
+  if (real_under(real, dir)) return fail(kUsage, L"--out: %s", out_path_text(dt::surf::kPathUnderLoader));
+  if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return fail(kUsage, L"--out: файл уже существует");
+  DWORD e = GetLastError();
+  if (e != ERROR_FILE_NOT_FOUND) return fail(kUsage, L"--out: файл не проверен (ошибка %lu)", e);
+  return kOk;
+}
+
+// Новый файл (CREATE_NEW); реальный каталог перепроверяется по описателю. Ошибка — файл удалён.
+int write_new_file(const wchar_t* out, const uint8_t* data, size_t len) {
+  wchar_t dir[MAX_PATH];
+  if (!loader_dir(dir)) return fail(kWinApi, L"путь загрузчика не разобран");
+  HANDLE f = CreateFileW(out, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return fail(kWinApi, L"--out: файл не создан (ошибка %lu)", GetLastError());
+  wchar_t real[MAX_PATH];
+  if (!real_dir_of(f, true, real) || real_under(real, dir)) {
+    CloseHandle(f);
+    DeleteFileW(out);
+    return fail(kUsage, L"--out: реальный путь файла недопустим (каталог загрузчика или не локальный диск)");
+  }
+  DWORD done = 0;
+  BOOL ok = len <= 0x7FFFFFFFu && WriteFile(f, data, static_cast<DWORD>(len), &done, nullptr) && done == len;
+  DWORD e = ok ? 0 : GetLastError();
+  CloseHandle(f);
+  if (!ok) {
+    DeleteFileW(out);
+    return fail(kWinApi, L"--out: запись не удалась (ошибка %lu), файл удалён", e);
+  }
+  return kOk;
+}
+
+const wchar_t* arm_code_text(DWORD code) {
+  switch (code) {
+    case dt::snap::kArmInactive: return L"probe не активна";
+    case dt::snap::kArmBusy: return L"хук копирует, занято";
+    case dt::snap::kArmUnsupported: return L"не поддерживается (x86)";
+    default: return L"неизвестный код";
+  }
+}
+
+// Снять запрос (DtCaptureArm(0)); «занято» — повтор через 100 мс, до 1 с. Неудача —
+// предупреждение: запрос остаётся, хук только сравнивает хеш (копия — в свой .bss).
+void capture_disarm(HANDLE proc, void* fn, DWORD pid) {
+  for (int i = 0; i < 10; ++i) {
+    DWORD code = 0, err = 0;
+    CallResult r = remote_call(proc, fn, nullptr, kArmTimeoutMs, &code, &err);
+    if (r != kCallOk) {
+      warn(L"предупреждение: DtCaptureArm(0) в pid %lu не выполнен (ошибка %lu); запрос захвата не снят\n", pid,
+           err);
+      return;
+    }
+    if (code != dt::snap::kArmBusy) {
+      if (code != dt::snap::kArmOk) {
+        warn(L"предупреждение: DtCaptureArm(0) в pid %lu вернул %lu (%s)\n", pid, code, arm_code_text(code));
+      }
+      return;
+    }
+    Sleep(kCapPollMs);
+  }
+  warn(L"предупреждение: запрос захвата в pid %lu не снят (хук занят)\n", pid);
+}
+
+// Опрос DtCapture до state 3; *cap — заголовок. kOk — копия готова.
+int capture_wait(HANDLE proc, BYTE* addr, DWORD pid, uint64_t want, DWORD wait_s, dt::snap::Capture* cap) {
+  using namespace dt::snap;
+  const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(wait_s) * 1000;
+  for (;;) {
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(proc, addr, cap, kCapHeaderBytes, &got) || got != kCapHeaderBytes) {
+      return fail(kWinApi, L"ReadProcessMemory DtCapture в pid %lu: ошибка %lu", pid, GetLastError());
+    }
+    dt::surf::CapCheck hc = dt::surf::check_capture_header(*cap, want, kMachine);
+    if (hc == dt::surf::kCapHeader) {
+      return fail(kDumpFailed, L"заголовок DtCapture в pid %lu не прошёл проверку (magic, версия, размер, Machine)",
+                  pid);
+    }
+    if (hc == dt::surf::kCapHash) return fail(kDumpFailed, L"в DtCapture pid %lu чужой хеш — запрос сменился", pid);
+    const long st = cap->state;
+    if (st == kCapReady) return kOk;
+    if (st == kCapOversize) {
+      return fail(kSurfaceMissing, L"поверхность найдена, но %lux%lu больше %lu px — пиксели не скопированы",
+                  static_cast<unsigned long>(cap->w), static_cast<unsigned long>(cap->h),
+                  static_cast<unsigned long>(kCapPixels));
+    }
+    if (st != kCapArmed && st != kCapCopying) {
+      return fail(kDumpFailed, L"запрос захвата в pid %lu снят без копии (state %ld)", pid, st);
+    }
+    if (WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) return fail(kNoTarget, L"pid %lu завершился", pid);
+    if (GetTickCount64() >= deadline) {
+      return fail(kSurfaceMissing, L"поверхность с этим хешем не встретилась за %lu с (перерисуйте её: наведите, "
+                                   L"откройте диалог, увеличьте --wait)",
+                  wait_s);
+    }
+    Sleep(kCapPollMs);
+  }
+}
+
+// Копия готова: заголовок, пиксели, хеш — в cap->pixels. kOk — проверено.
+int capture_read(HANDLE proc, BYTE* addr, DWORD pid, uint64_t want, dt::snap::Capture* cap) {
+  using namespace dt::surf;
+  CapCheck hc = check_capture_header(*cap, want, kMachine);
+  if (hc != kCapOk) {
+    return fail(kDumpFailed, L"заголовок копии в pid %lu не прошёл проверку (%s)", pid,
+                hc == kCapSize ? L"размер" : L"заголовок или хеш");
+  }
+  const SIZE_T bytes = static_cast<SIZE_T>(cap->w) * cap->h * 4;
+  SIZE_T got = 0;
+  if (!ReadProcessMemory(proc, addr + kCapHeaderBytes, cap->pixels, bytes, &got) || got != bytes) {
+    return fail(kWinApi, L"ReadProcessMemory пикселей DtCapture в pid %lu: ошибка %lu", pid, GetLastError());
+  }
+  if (check_capture_pixels(cap->pixels, cap->w, cap->h, want) != kCapOk) {
+    return fail(kDumpFailed, L"хеш копии в pid %lu не совпал с запрошенным (рваная копия)", pid);
+  }
+  return kOk;
+}
+
+// Пиксели → PNG (прямая альфа) → новый файл → строка JSON в stdout.
+int capture_save(const dt::snap::Capture& cap, uint64_t want, const wchar_t* out) {
+  const size_t px = static_cast<size_t>(cap.w) * cap.h;
+  const size_t bound = dt::png::encode_bound(cap.w, cap.h);
+  uint8_t* rgba = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, px * 4));
+  uint8_t* file = bound != 0 ? static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bound)) : nullptr;
+  int rc = kOk;
+  size_t len = 0;
+  if (rgba == nullptr || file == nullptr) {
+    rc = fail(kWinApi, L"нет памяти под PNG");
+  } else {
+    dt::png::argb32_premul_to_rgba(cap.pixels, cap.w, cap.h, rgba);
+    dt::png::Error e = dt::png::encode_rgba_stored(rgba, cap.w, cap.h, file, bound, &len);
+    if (e != dt::png::kOk) {
+      rc = fail(kWinApi, L"PNG не собран: %hs", dt::png::error_name(e));
+    } else {
+      rc = write_new_file(out, file, len);
+    }
+  }
+  if (rgba != nullptr) HeapFree(GetProcessHeap(), 0, rgba);
+  if (file != nullptr) HeapFree(GetProcessHeap(), 0, file);
+  if (rc != kOk) return rc;
+  bool f = true;
+  jput(L'{');
+  jkey(&f, "hash");
+  jhex64(want);
+  jkv(&f, "w", cap.w);
+  jkv(&f, "h", cap.h);
+  jkv(&f, "bytes", len);
+  jraw(L"}\n");
+  jflush();
+  return kOk;
+}
+
+struct SurfaceArgs {
+  uint64_t hash;
+  const wchar_t* out;
+  DWORD wait_s;
+  bool redraw;
+};
+
+int surface_with_dll(const Target& t, const DllImage& dll, const SurfaceArgs& a) {
+  DWORD err = 0;
+  OurModules m;
+  if (!scan_our_modules(t.pid, nullptr, dll.path, &m, &err)) {
+    return fail(kWinApi, L"снимок модулей pid %lu: ошибка %lu", t.pid, err);
+  }
+  if (!m.any[kProbe]) return fail(kNotLoaded, L"probe не загружена в pid %lu", t.pid);
+  if (!m.ours[kProbe]) {
+    return fail(kForeign, L"в pid %lu модуль с именем %s из другого каталога — не трогаю", t.pid,
+                kDllNames[kProbe][kArchIndex]);
+  }
+  HANDLE rd = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, t.pid);
+  if (rd == nullptr) return fail(kWinApi, L"OpenProcess (чтение) pid %lu: ошибка %lu", t.pid, GetLastError());
+  bool same = headers_match(rd, m.base[kProbe], dll);
+  CloseHandle(rd);
+  if (!same) {
+    return fail(kForeign, L"модуль в pid %lu не совпадает с файлом %s (пересобран?) — не трогаю", t.pid,
+                kDllNames[kProbe][kArchIndex]);
+  }
+  dt::snap::Capture* cap =
+      static_cast<dt::snap::Capture*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(dt::snap::Capture)));
+  if (cap == nullptr) return fail(kWinApi, L"нет памяти под копию");
+  HANDLE proc = nullptr;
+  int rc = open_for_write(t, &proc);
+  if (rc != kOk) {
+    HeapFree(GetProcessHeap(), 0, cap);
+    return rc;
+  }
+  void* arm = m.base[kProbe] + dll.rva_cap_arm;
+  BYTE* addr = m.base[kProbe] + dll.rva_capture;
+  DWORD code = 0;
+  // На x86 аргумент потока 32-битный: DLL отвечает kArmUnsupported, хеш не используется.
+  CallResult r =
+      remote_call(proc, arm, reinterpret_cast<void*>(static_cast<uintptr_t>(a.hash)), kArmTimeoutMs, &code, &err);
+  if (r == kCallTimeout) {
+    rc = fail(kDumpFailed, L"DtCaptureArm в pid %lu не завершился за %lu с", t.pid, kArmTimeoutMs / 1000);
+  } else if (r == kCallError) {
+    rc = fail(kWinApi, L"поток DtCaptureArm в pid %lu: ошибка %lu", t.pid, err);
+  } else if (code != dt::snap::kArmOk) {
+    rc = fail(kDumpFailed, L"DtCaptureArm в pid %lu вернул %lu (%s)", t.pid, code, arm_code_text(code));
+  } else {
+    if (a.redraw) {
+      RedrawReport rep;
+      if (run_redraw(t, kMechR1, kScopeAll, false, &rep) != kOk) {
+        warn(L"предупреждение: R1 не завершена (окон: %d), жду поверхность дальше\n", rep.done);
+      }
+    }
+    rc = capture_wait(proc, addr, t.pid, a.hash, a.wait_s, cap);
+    if (rc == kOk) rc = capture_read(proc, addr, t.pid, a.hash, cap);
+    capture_disarm(proc, arm, t.pid);
+    if (rc == kOk) rc = capture_save(*cap, a.hash, a.out);
+  }
+  CloseHandle(proc);
+  HeapFree(GetProcessHeap(), 0, cap);
+  return rc;
+}
+
+int cmd_surface(const SurfaceArgs& a, DWORD want) {
+  int rc = check_out_file(a.out);
+  if (rc != kOk) return rc;
+  Target t;
+  rc = select_target(want, &t);
+  if (rc != kOk) return rc;
+  rc = check_bitness(t);
+  HANDLE op = nullptr;
+  if (rc == kOk) rc = acquire_op_lock(t.pid, &op);
+  if (rc == kOk) {
+    DllImage dll;
+    DllStatus ds = open_dll(kProbe, &dll);
+    if (ds == kDllOk && (dll.rva_cap_arm == 0 || dll.rva_capture == 0)) {
+      close_dll(&dll);
+      ds = kDllNoCaptureExport;
+    }
+    if (ds != kDllOk) {
+      rc = fail(kBadDll, L"%s: %s (нужен для RVA DtCaptureArm/DtCapture)", kDllNames[kProbe][kArchIndex],
+                dll_status_text(ds));
+    } else {
+      rc = surface_with_dll(t, dll, a);
       close_dll(&dll);
     }
   }
@@ -2706,6 +3104,8 @@ int wmain(int argc, wchar_t** argv) {
   DWORD pid = 0;
   const wchar_t* pos = nullptr;    // механизм redraw
   const wchar_t* scope = nullptr;  // --scope redraw
+  const wchar_t* out = nullptr;    // --out probe-surface
+  const wchar_t* wait = nullptr;   // --wait probe-surface
   bool list = false, no_redraw = false;
   for (int i = 2; i < argc; ++i) {
     const wchar_t* a = argv[i];
@@ -2715,6 +3115,14 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (eq(a, L"--scope") && scope == nullptr && i + 1 < argc) {
       scope = argv[++i];
+      continue;
+    }
+    if (eq(a, L"--out") && out == nullptr && i + 1 < argc) {
+      out = argv[++i];
+      continue;
+    }
+    if (eq(a, L"--wait") && wait == nullptr && i + 1 < argc) {
+      wait = argv[++i];
       continue;
     }
     if (eq(a, L"--list") && !list) {
@@ -2734,13 +3142,47 @@ int wmain(int argc, wchar_t** argv) {
   }
   const wchar_t* cmd = argv[1];
   const bool is_redraw = eq(cmd, L"redraw");
-  if (!is_redraw && (pos != nullptr || scope != nullptr || list)) {
-    warn(L"механизм, --scope и --list — только у redraw\n");
+  const bool is_surface = eq(cmd, L"probe-surface");
+  if (!is_redraw && (scope != nullptr || list)) {
+    warn(L"--scope и --list — только у redraw\n");
     return usage();
   }
-  if (no_redraw && !eq(cmd, L"load") && !eq(cmd, L"unload")) {
-    warn(L"--no-redraw — только у load и unload\n");
+  if (!is_redraw && !is_surface && pos != nullptr) {
+    warn(L"позиционный аргумент — только у redraw (механизм) и probe-surface (хеш)\n");
     return usage();
+  }
+  if (!is_surface && (out != nullptr || wait != nullptr)) {
+    warn(L"--out и --wait — только у probe-surface\n");
+    return usage();
+  }
+  if (no_redraw && !eq(cmd, L"load") && !eq(cmd, L"unload") && !is_surface) {
+    warn(L"--no-redraw — только у load, unload и probe-surface\n");
+    return usage();
+  }
+  if (is_surface) {
+    SurfaceArgs sa = {0, out, kCapWaitDefaultS, !no_redraw};
+    char hex[17];
+    int n = 0;
+    for (; pos != nullptr && pos[n] != 0 && n < 17; ++n) {
+      hex[n] = pos[n] < 0x80 ? static_cast<char>(pos[n]) : '?';
+    }
+    if (pos == nullptr || n != 16 || !dt::hash_from_hex(hex, 16, &sa.hash) || sa.hash == 0) {
+      warn(L"probe-surface: нужен хеш — 16 hex-цифр, не ноль (поле hash из ext_surfaces)\n");
+      return usage();
+    }
+    if (out == nullptr) {
+      warn(L"probe-surface: нужен --out X:\\путь\\файл.png\n");
+      return usage();
+    }
+    if (wait != nullptr) {
+      DWORD w = 0;
+      if (!parse_pid(wait, &w) || w > kCapWaitMaxS) {
+        warn(L"probe-surface: --wait — целое 1…%lu\n", kCapWaitMaxS);
+        return usage();
+      }
+      sa.wait_s = w;
+    }
+    return cmd_surface(sa, pid);
   }
   if (is_redraw) {
     int mech = -1;

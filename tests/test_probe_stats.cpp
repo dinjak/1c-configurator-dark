@@ -2,6 +2,7 @@
 // Чистая логика probe (core/probe_stats) и экспорты DLL probe вне 1С.
 #include <windows.h>
 
+#include <stddef.h>
 #include <string.h>
 
 #include "core/dtstart.h"
@@ -478,12 +479,17 @@ TEST(probe_snapshot_tables) {
   CHECK(strcmp(snap::kCounterNames[snap::kStopOffset0], "stop_offset0") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kStopOffsetBad], "stop_offset_bad") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kTimelineLate], "timeline_late") == 0);
-  CHECK(strcmp(snap::kCounterNames[snap::kEpochCounters - 1], "timeline_late") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kExtHashed], "ext_hashed") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kExtBig], "ext_big") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kExtNewHash], "ext_new_hash") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kCapCopied], "cap_copied") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kEpochCounters - 1], "cap_too_big") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kTimelineOverflow], "timeline_overflow") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kNamesFull], "names_full") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kFillsFull], "fills_full") == 0);
   CHECK(strcmp(snap::kCounterNames[snap::kTimelineLost], "timeline_lost") == 0);
-  CHECK(strcmp(snap::kCounterNames[snap::kOverflowEnd - 1], "timeline_lost") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kExtFull], "ext_full") == 0);
+  CHECK(strcmp(snap::kCounterNames[snap::kOverflowEnd - 1], "sizes_full") == 0);
   // Восемь хуков: прежние три на своих местах, новые — в конце.
   CHECK_EQ(static_cast<uint32_t>(snap::kHooks), 8u);
   for (uint32_t i = 0; i < snap::kHooks; ++i) CHECK(snap::kHookNames[i] != nullptr);
@@ -499,7 +505,39 @@ TEST(probe_snapshot_tables) {
   CHECK(strcmp(snap::kFillKindNames[snap::kFillSetRgb], "set_source_rgb") == 0);
   CHECK(strcmp(snap::kFillKindNames[snap::kFillStopRgba], "color_stop_rgba") == 0);
   CHECK(strcmp(snap::kFillKindNames[snap::kFillSetRgba], "set_source_rgba") == 0);
-  CHECK_EQ(snap::kVersion, 2u);
+  CHECK_EQ(snap::kVersion, 3u);
+}
+
+// v3: раскладка новых записей снимка и захвата (общая с загрузчиком).
+static_assert(sizeof(snap::SnapExt) == 24 && offsetof(snap::SnapExt, w) == 16 && offsetof(snap::SnapExt, caller) == 21,
+              "snapshot: SnapExt v3");
+static_assert(sizeof(snap::SnapSize) == 16 && offsetof(snap::SnapSize, hits) == 8 &&
+                  offsetof(snap::SnapSize, first_ms) == 12,
+              "snapshot: SnapSize v3");
+static_assert(offsetof(snap::Capture, state) == 16 && offsetof(snap::Capture, hash) == 24 &&
+                  offsetof(snap::Capture, w) == 32 && offsetof(snap::Capture, pixels) == 40,
+              "snapshot: Capture v1");
+static_assert(snap::kCapPixels == 65536 && snap::kExtHashMaxPx == 65536 && snap::kExt == 512 && snap::kSizes == 256,
+              "snapshot: v3 limits");
+
+TEST(probe_size_key) {
+  uint16_t w = 0, h = 0, page = 0;
+  uint8_t fmt = 0;
+  uint64_t k = snap::size_key(75, 23, 0, 0);
+  CHECK_EQ(k, 75ull | (23ull << 16) | (1ull << 40));
+  snap::size_unpack(k, &w, &h, &fmt, &page);
+  CHECK(w == 75 && h == 23 && fmt == 0 && page == 0);
+  // Насыщенные размеры, формат -1 (255), страница «нет» (0xFFFF) — ключ не 0 и обратим.
+  k = snap::size_key(0xFFFF, 0xFFFF, 0xFF, probe::kNoPage);
+  CHECK(k != 0);
+  snap::size_unpack(k, &w, &h, &fmt, &page);
+  CHECK(w == 0xFFFF && h == 0xFFFF && fmt == 0xFF && page == probe::kNoPage);
+  // Нулевой размер (пустая поверхность) — ключ всё равно не 0.
+  CHECK(snap::size_key(0, 0, 0, 0) != 0);
+  // Разные поля — разные ключи.
+  CHECK(snap::size_key(1, 2, 0, 3) != snap::size_key(2, 1, 0, 3));
+  CHECK(snap::size_key(1, 2, 0, 3) != snap::size_key(1, 2, 1, 3));
+  CHECK(snap::size_key(1, 2, 0, 3) != snap::size_key(1, 2, 0, 4));
 }
 
 TEST(probe_dll_outside_1c) {
@@ -529,6 +567,26 @@ TEST(probe_dll_outside_1c) {
     // DtSnapshot — в доступной на запись неисполняемой памяти.
     MEMORY_BASIC_INFORMATION mbi;
     CHECK(VirtualQuery(s, &mbi, sizeof(mbi)) == sizeof(mbi));
+    DWORD p = mbi.Protect & 0xFF;
+    CHECK(p == PAGE_READWRITE || p == PAGE_WRITECOPY);
+  }
+  // v3: DtCaptureArm и DtCapture. Вне 1С probe не активен: запрос — 1 (x86 — всегда 3),
+  // сброс — 0; DtCapture в памяти с записью без исполнения.
+  Fn arm = reinterpret_cast<Fn>(GetProcAddress(m, "DtCaptureArm"));
+  const snap::Capture* cap = reinterpret_cast<const snap::Capture*>(GetProcAddress(m, "DtCapture"));
+  CHECK(arm != nullptr && cap != nullptr);
+  if (arm && cap) {
+#if defined(_WIN64)
+    CHECK_EQ(arm(reinterpret_cast<LPVOID>(static_cast<uintptr_t>(0x1234567890abcdefull))), 1u);
+    CHECK_EQ(arm(nullptr), 0u);
+#else
+    CHECK_EQ(arm(reinterpret_cast<LPVOID>(static_cast<uintptr_t>(0x12345678u))), 3u);
+    CHECK_EQ(arm(nullptr), 3u);
+#endif
+    CHECK_EQ(cap->state, 0L);
+    CHECK_EQ(cap->hash, 0ull);
+    MEMORY_BASIC_INFORMATION mbi;
+    CHECK(VirtualQuery(cap, &mbi, sizeof(mbi)) == sizeof(mbi));
     DWORD p = mbi.Protect & 0xFF;
     CHECK(p == PAGE_READWRITE || p == PAGE_WRITECOPY);
   }

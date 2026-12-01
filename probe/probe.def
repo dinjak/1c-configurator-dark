@@ -4,3 +4,5 @@ EXPORTS
   DtStop
   DtDump
   DtSnapshot DATA
+  DtCaptureArm
+  DtCapture DATA

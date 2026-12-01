@@ -2,8 +2,11 @@
 // Снимок probe (M3b): POD-структура, общая для DLL probe и загрузчика. DtDump под
 // g_lock копирует живые таблицы в экспорт DtSnapshot (DATA); загрузчик читает его
 // ReadProcessMemory по RVA из файла и печатает JSON. Только типы фиксированной
-// ширины; загрузчик и DLL одной битности, поэтому раскладка совпадает. Наружу не
+// ширины; загрузчик и DLL одной битности, поэтому раскладка совпадает. В снимок не
 // попадают текст, индексы глифов и их хеши, пиксели, адреса и пути (только basename).
+// v3: поверхности вне 8…48 — хеш (ext) или только размер (sizes). Пиксели одной
+// поверхности по хешу — только в отдельном экспорте DtCapture (Capture ниже), по запросу
+// DtCaptureArm загрузчика (probe-surface), для справки.
 #pragma once
 #include <stdint.h>
 
@@ -11,7 +14,7 @@ namespace dt {
 namespace snap {
 
 const uint32_t kMagic = 0x53504443;  // "CDPS"
-const uint32_t kVersion = 2;
+const uint32_t kVersion = 3;
 
 const uint32_t kSurfaces = 2048;
 const uint32_t kColors = 512;
@@ -21,7 +24,22 @@ const uint32_t kNames = 64;
 const uint32_t kNameLen = 64;
 const uint32_t kBuckets = 4096;  // кольцо
 const uint32_t kBucketMs = 250;
+const uint32_t kExt = 512;     // поверхности вне 8…48 с хешем
+const uint32_t kSizes = 256;   // размеры без хеша (не ARGB32 или больше kExtHashMaxPx)
+const uint32_t kExtHashMaxPx = 65536;  // w*h, до которого поверхность вне 8…48 хешируется
 const uint32_t kTimelineFields = 4;  // new_ptr, new_hash, pattern_calls, glyph_runs
+// Ключ таблицы размеров: w | h << 16 | fmt << 32 | (страница + 1) << 40. Никогда не 0.
+inline uint64_t size_key(uint16_t w, uint16_t h, uint8_t fmt, uint16_t page) {
+  return static_cast<uint64_t>(w) | (static_cast<uint64_t>(h) << 16) | (static_cast<uint64_t>(fmt) << 32) |
+         (static_cast<uint64_t>(static_cast<uint32_t>(page) + 1) << 40);
+}
+inline void size_unpack(uint64_t key, uint16_t* w, uint16_t* h, uint8_t* fmt, uint16_t* page) {
+  *w = static_cast<uint16_t>(key);
+  *h = static_cast<uint16_t>(key >> 16);
+  *fmt = static_cast<uint8_t>(key >> 32);
+  *page = static_cast<uint16_t>(((key >> 40) & 0xFFFFFFu) - 1);
+}
+
 // Слово шкалы: (номер корзины + 1) << kTlCountBits | счётчик; 0 — пусто.
 const uint32_t kTlCountBits = 40;
 const uint32_t kTlTagBits = 24;
@@ -160,6 +178,12 @@ enum Counter : uint32_t {
   kStopOffsetMid,
   kStopOffsetBad,
   kTimelineLate,  // запись в корзину, уже выданную дампом
+  // v3: поверхности вне 8…48; surf_size_out = ext_hashed + ext_big
+  kExtHashed,
+  kExtBig,      // не хешировалась: больше kExtHashMaxPx, нет data, stride или пустая
+  kExtNewHash,
+  kCapCopied,   // DtCapture: пиксели скопированы
+  kCapTooBig,   // DtCapture: w*h > kCapPixels
   kEpochCounters,
   // переполнения (не сбрасываются)
   kSurfFull = kEpochCounters,
@@ -172,6 +196,8 @@ enum Counter : uint32_t {
   kNamesFull,  // заполняет DtDump: страниц, отнесённых к "other"
   kFillsFull,
   kTimelineLost,  // вытеснена корзина, ещё не выданная дампом
+  kExtFull,
+  kSizesFull,
   kOverflowEnd,
   // раскладка глифа (не сбрасывается)
   kLayoutRuns = kOverflowEnd,
@@ -190,8 +216,9 @@ static const char* const kCounterNames[kCounters] = {
     "dup_runs", "dup_pairs", "dup_far", "dup_torn",
     "set_rgb_calls", "pat_rgb_calls", "pat_rgba_calls", "stop_rgb_calls", "stop_rgba_calls", "fill_inexact",
     "stop_offset0", "stop_offset1", "stop_offset_mid", "stop_offset_bad", "timeline_late",
+    "ext_hashed", "ext_big", "ext_new_hash", "cap_copied", "cap_too_big",
     "surf_full", "ptr_full", "colors_full", "alpha_full", "pages_full", "timeline_overflow", "frame_slot_busy",
-    "names_full", "fills_full", "timeline_lost",
+    "names_full", "fills_full", "timeline_lost", "ext_full", "sizes_full",
     "runs", "s24_plausible", "s24_implausible", "s20_plausible", "s20_implausible", "decisive24", "decisive20",
 };
 
@@ -236,6 +263,32 @@ struct SnapFill {
 };
 static_assert(sizeof(SnapFill) == 16, "snapshot: SnapFill layout");
 
+// Поверхность вне 8…48 с хешем (v3). fmt — всегда ARGB32 (0).
+struct SnapExt {
+  uint64_t hash;  // fnv1a64-argb32-v1, 0 → 1
+  uint32_t first_ms;
+  uint32_t hits;  // за эпоху
+  uint16_t w;
+  uint16_t h;
+  uint8_t fmt;
+  uint8_t caller;
+  uint8_t reserved[2];
+};
+static_assert(sizeof(SnapExt) == 24, "snapshot: SnapExt layout");
+
+// Размер без хеша (v3): не ARGB32 любого размера или ARGB32 вне 8…48 без хеша.
+// w, h насыщаются до 65535; fmt — cairo_format_t младшим байтом (-1 → 255).
+struct SnapSize {
+  uint16_t w;
+  uint16_t h;
+  uint8_t fmt;
+  uint8_t caller;
+  uint8_t reserved[2];
+  uint32_t hits;  // за эпоху
+  uint32_t first_ms;
+};
+static_assert(sizeof(SnapSize) == 16, "snapshot: SnapSize layout");
+
 struct ProbeSnapshot {
   uint32_t magic;
   uint32_t version;
@@ -264,10 +317,14 @@ struct ProbeSnapshot {
   uint32_t nalpha;
   uint32_t nnames;
   uint32_t nfills;
+  uint32_t next;    // v3
+  uint32_t nsizes;  // v3
   SnapSurface surfaces[kSurfaces];
   SnapColor colors[kColors];
   SnapAlpha alpha[kAlpha];
   SnapFill fills[kFills];
+  SnapExt ext[kExt];
+  SnapSize sizes[kSizes];
   uint16_t names[kNames][kNameLen];  // basename модуля, UTF-16, с нулём
 
   uint32_t dup_bins[kDupBins];  // [(dy+7)*15 + (dx+7)] * 8 + флаги (поток 1, поверхность 2, цвет 4)
@@ -286,6 +343,50 @@ struct ProbeSnapshot {
   uint32_t timeline_from;
   uint64_t timeline[kBuckets][kTimelineFields];
 };
+
+// ---------------------------------------------------------------------------
+// Захват пикселей одной поверхности (экспорт DtCapture, DATA, .bss, отдельно от снимка).
+// Только для справки: загрузчик (probe-surface) пишет PNG в указанный пользователем файл.
+// Копирует хук cairo_pattern_create_for_surface, пока поверхность жива, — из data в свой
+// .bss; в поверхность 1С ничего не пишется. Запрос — DtCaptureArm (только x64).
+
+const uint32_t kCapMagic = 0x43504443;  // "CDPC"
+const uint32_t kCapVersion = 1;
+const uint32_t kCapPixels = 65536;
+static_assert(kCapPixels >= kExtHashMaxPx, "snapshot: capture smaller than ext hash limit");
+
+// state: меняют DtCaptureArm (под g_lock) и хук — только Interlocked.
+enum CapState : long {
+  kCapIdle = 0,     // запроса нет
+  kCapArmed = 1,    // запрос: ждём поверхность с hash
+  kCapCopying = 2,  // хук копирует
+  kCapReady = 3,    // w, h, pixels готовы
+  kCapOversize = 4,  // w*h > kCapPixels, пиксели не копировались
+};
+
+// Коды DtCaptureArm.
+enum CapArm : uint32_t {
+  kArmOk = 0,
+  kArmInactive = 1,     // probe не активен
+  kArmBusy = 2,         // хук копирует (state 2)
+  kArmUnsupported = 3,  // x86: 64-битный хеш не помещается в аргумент потока
+};
+
+struct Capture {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t size;     // sizeof(Capture)
+  uint16_t machine;  // IMAGE_FILE_MACHINE_*
+  uint16_t reserved0;
+  volatile long state;  // CapState; LONG для Interlocked*
+  uint32_t reserved1;
+  uint64_t hash;  // запрошенный хеш (0 → 1, как ключ ext)
+  uint32_t w;
+  uint32_t h;
+  uint32_t pixels[kCapPixels];  // ARGB32 premul, строки по w без хвоста stride
+};
+static_assert(sizeof(long) == 4, "snapshot: LONG is 32-bit");
+static_assert(sizeof(Capture) == 40 + 4 * kCapPixels, "snapshot: Capture layout");
 
 }  // namespace snap
 }  // namespace dt

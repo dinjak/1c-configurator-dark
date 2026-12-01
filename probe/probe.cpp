@@ -6,6 +6,8 @@
 // cairo_pattern_add_color_stop_rgb[a]. Данные копятся в статических таблицах без
 // блокировок; DtDump копирует их в экспорт DtSnapshot, загрузчик читает снимок и
 // печатает JSON. Указатели паттернов не сохраняются и наружу не выдаются.
+// v3: поверхности вне 8…48 — хеш (w*h ≤ 65536) или только размер; по запросу DtCaptureArm
+// хук копирует пиксели одной поверхности с заданным хешем в экспорт DtCapture (свой .bss).
 //
 // В хуке: нет выделения памяти, блокировок, файлов, GetModuleHandle*, flush; только
 // Interlocked/атомарные операции. DllMain и хуки g_lock не берут; своих потоков нет.
@@ -37,6 +39,8 @@ const DWORD kStartPatch = 5;     // ошибка патча (журнал пол
 const DWORD kDumpOk = 0;
 const DWORD kDumpInactive = 1;
 const DWORD kDumpError = 2;
+
+static_assert(snap::kCapIdle == 0 && snap::kCapReady == 3, "snapshot: capture states");
 
 static_assert(patch::kErrModules + 1 == snap::kPatchStatusCount, "snapshot: patch::Status names out of sync");
 static_assert(sizeof(patch::Stats) == (snap::kPatchStats - 1) * sizeof(uint32_t), "snapshot: patch::Stats out of sync");
@@ -146,6 +150,18 @@ std::atomic<uint32_t> g_surf_hits[snap::kSurfaces];
 
 probe::KeyIndex<kPtrs> g_ptrs;  // указатели поверхностей: только признак «новый»
 
+// v3: поверхности вне 8…48 с хешем; ключ — хеш (0 → 1).
+// meta: w | h << 16 | страница << 32 (kNoPage — нет); 0 — ещё не записано.
+probe::KeyIndex<snap::kExt> g_ext;
+std::atomic<uint64_t> g_ext_meta[snap::kExt];
+std::atomic<uint32_t> g_ext_first[snap::kExt];
+std::atomic<uint32_t> g_ext_hits[snap::kExt];
+
+// v3: размеры без хеша; ключ — snap::size_key.
+probe::KeyIndex<snap::kSizes> g_sizes;
+std::atomic<uint32_t> g_size_first[snap::kSizes];
+std::atomic<uint32_t> g_size_hits[snap::kSizes];
+
 // Ключ цветов: rgba | (страница + 1) << 32.
 probe::KeyIndex<snap::kColors> g_colors;
 std::atomic<uint32_t> g_color_runs[snap::kColors];
@@ -172,8 +188,11 @@ glyph::SelfCheck g_self;
 }  // namespace
 
 // Снимок для загрузчика (экспорт DATA, .bss): пишет только DtDump под g_lock.
+// Захват пикселей по хешу (экспорт DATA, .bss): заголовок пишет DtStart, state —
+// DtCaptureArm и хук (Interlocked), w/h/pixels — только хук в состоянии kCapCopying.
 extern "C" {
 snap::ProbeSnapshot DtSnapshot;
+snap::Capture DtCapture;
 }
 
 namespace {
@@ -223,6 +242,83 @@ uint64_t color_key(uint32_t rgba, uint16_t page) {
 // ---------------------------------------------------------------------------
 // Сбор (только при g_active)
 
+uint16_t sat16(int v) { return v <= 0 ? 0 : (v >= 0xFFFF ? 0xFFFF : static_cast<uint16_t>(v)); }
+
+// v3: размер без хеша в g_sizes.
+void collect_size(int w, int h, int fmt, void* ret, uint32_t ms) {
+  bool inserted = false;
+  uint64_t key = snap::size_key(sat16(w), sat16(h), static_cast<uint8_t>(fmt), page_index(ret));
+  uint32_t i = g_sizes.insert(key, &inserted);
+  if (i == probe::kNone) {
+    bump(snap::kSizesFull);
+    return;
+  }
+  if (inserted) g_size_first[i].store(ms, std::memory_order_relaxed);
+  g_size_hits[i].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Копия пикселей для DtCapture: только если загрузчик запросил этот хеш. Пишется только
+// свой .bss; поверхность 1С только читается (строки по 4w байт с шагом stride).
+void capture_try(uint64_t key, const unsigned char* data, uint32_t w, uint32_t h, uint32_t stride) {
+  snap::Capture& c = DtCapture;
+  if (c.state != snap::kCapArmed || c.hash != key) return;
+  if (InterlockedCompareExchange(&c.state, snap::kCapCopying, snap::kCapArmed) != snap::kCapArmed) return;
+  if (static_cast<uint64_t>(w) * h > snap::kCapPixels) {
+    c.w = w;
+    c.h = h;
+    bump(snap::kCapTooBig);
+    InterlockedExchange(&c.state, snap::kCapOversize);
+    return;
+  }
+  for (uint32_t y = 0; y < h; ++y) {
+    memcpy(&c.pixels[static_cast<size_t>(y) * w], data + static_cast<size_t>(y) * stride, static_cast<size_t>(w) * 4);
+  }
+  c.w = w;
+  c.h = h;
+  bump(snap::kCapCopied);
+  InterlockedExchange(&c.state, snap::kCapReady);
+}
+
+// v3: ARGB32 вне 8…48. w*h ≤ kExtHashMaxPx, data и stride в порядке — хеш в g_ext (и
+// захват по запросу), иначе только размер в g_sizes. Без flush: те же геттеры, что для значков.
+void collect_ext(void* surface, int w, int h, int fmt, void* ret, uint32_t ms) {
+  const unsigned char* data = nullptr;
+  int stride = 0;
+  uint64_t hv = 0;
+  bool hashed = false;
+  if (w >= 1 && h >= 1 && static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= snap::kExtHashMaxPx) {
+    data = g_image_get_data(surface);
+    if (data != nullptr) {
+      stride = g_image_get_stride(surface);
+      hashed = stride >= 4 * w &&
+               hash_argb32(data, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(stride), &hv);
+    }
+  }
+  if (!hashed) {
+    bump(snap::kExtBig);
+    collect_size(w, h, fmt, ret, ms);
+    return;
+  }
+  bump(snap::kExtHashed);
+  const uint64_t key = hv != 0 ? hv : 1;
+  bool inserted = false;
+  uint32_t i = g_ext.insert(key, &inserted);
+  if (i == probe::kNone) {
+    bump(snap::kExtFull);
+  } else {
+    if (inserted) {
+      uint16_t page = page_index(ret);
+      g_ext_first[i].store(ms, std::memory_order_relaxed);
+      uint64_t meta = static_cast<uint64_t>(sat16(w)) | (static_cast<uint64_t>(sat16(h)) << 16) |
+                      (static_cast<uint64_t>(page) << 32);
+      g_ext_meta[i].store(meta, std::memory_order_release);
+      bump(snap::kExtNewHash);
+    }
+    g_ext_hits[i].fetch_add(1, std::memory_order_relaxed);
+  }
+  capture_try(key, data, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(stride));
+}
+
 void collect_pattern(void* surface, void* ret, uint64_t q) {
   uint32_t ms = ms_since_start(q);
   bump(snap::kPatternCalls);
@@ -245,15 +341,17 @@ void collect_pattern(void* surface, void* ret, uint64_t q) {
     return;
   }
   int fmt = g_image_get_format(surface);
-  if (fmt != kCairoFormatArgb32) {
-    bump(snap::kSurfNotArgb32);
-    return;
-  }
   int w = g_image_get_width(surface);
   int h = g_image_get_height(surface);
+  if (fmt != kCairoFormatArgb32) {
+    bump(snap::kSurfNotArgb32);
+    collect_size(w, h, fmt, ret, ms);
+    return;
+  }
   if (w < static_cast<int>(kMinIcon) || w > static_cast<int>(kMaxIcon) || h < static_cast<int>(kMinIcon) ||
       h > static_cast<int>(kMaxIcon)) {
     bump(snap::kSurfSize);
+    collect_ext(surface, w, h, fmt, ret, ms);
     return;
   }
   const unsigned char* data = g_image_get_data(surface);
@@ -728,6 +826,15 @@ DWORD start_locked() {
   g_epoch = 0;
   g_prev_ms = 0;
   g_tl_floor.store(0, std::memory_order_relaxed);
+  DtCapture.magic = snap::kCapMagic;
+  DtCapture.version = snap::kCapVersion;
+  DtCapture.size = sizeof(snap::Capture);
+#if defined(_WIN64)
+  DtCapture.machine = IMAGE_FILE_MACHINE_AMD64;
+#else
+  DtCapture.machine = IMAGE_FILE_MACHINE_I386;
+#endif
+  InterlockedExchange(&DtCapture.state, snap::kCapIdle);
   InterlockedExchange(&g_active, 1);
   return kStartOk;
 }
@@ -802,6 +909,29 @@ void dump_locked() {
     o.caller = meta == 0 ? snap::kCallerUnknown : caller_of(p12 == 0xFFF ? kPages : p12);
     o.first_ms = static_cast<uint32_t>(meta >> 32);
     o.hits = g_surf_hits[i].exchange(0, std::memory_order_relaxed);
+  }
+  for (uint32_t i = 0; i < snap::kExt; ++i) {
+    uint64_t key = g_ext.key_at(i);
+    if (key == 0) continue;
+    uint64_t meta = g_ext_meta[i].load(std::memory_order_acquire);
+    snap::SnapExt& o = s.ext[s.next++];
+    o.hash = key;
+    o.w = static_cast<uint16_t>(meta);
+    o.h = static_cast<uint16_t>(meta >> 16);
+    o.fmt = static_cast<uint8_t>(kCairoFormatArgb32);
+    o.caller = meta == 0 ? snap::kCallerUnknown : caller_of(static_cast<uint16_t>(meta >> 32));
+    o.first_ms = g_ext_first[i].load(std::memory_order_relaxed);
+    o.hits = g_ext_hits[i].exchange(0, std::memory_order_relaxed);
+  }
+  for (uint32_t i = 0; i < snap::kSizes; ++i) {
+    uint64_t key = g_sizes.key_at(i);
+    if (key == 0) continue;
+    uint16_t page = kNoPage;
+    snap::SnapSize& o = s.sizes[s.nsizes++];
+    snap::size_unpack(key, &o.w, &o.h, &o.fmt, &page);
+    o.caller = caller_of(page);
+    o.first_ms = g_size_first[i].load(std::memory_order_relaxed);
+    o.hits = g_size_hits[i].exchange(0, std::memory_order_relaxed);
   }
   for (uint32_t i = 0; i < snap::kColors; ++i) {
     uint64_t key = g_colors.key_at(i);
@@ -941,6 +1071,38 @@ extern "C" DWORD WINAPI DtStop(LPVOID) {
   }
   LeaveCriticalSection(&g_lock);
   return rc;
+}
+
+// Запрос захвата пикселей (удалённый поток загрузчика probe-surface), под g_lock.
+// p — хеш поверхности (ключ ext, ≠ 0): записать hash, затем state = 1; p == 0 — сброс в 0.
+// 0 — готово; 1 — probe не активен; 2 — хук копирует (повторить позже); 3 — x86 (64-битный
+// хеш не помещается в аргумент потока).
+extern "C" DWORD WINAPI DtCaptureArm(LPVOID p) {
+#if !defined(_WIN64)
+  (void)p;
+  return snap::kArmUnsupported;
+#else
+  if (!g_lock_ready) return snap::kArmInactive;
+  const uint64_t want = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+  EnterCriticalSection(&g_lock);
+  DWORD rc = snap::kArmOk;
+  snap::Capture& c = DtCapture;
+  const LONG cur = c.state;
+  if (cur == snap::kCapCopying) {
+    rc = snap::kArmBusy;
+  } else if (want != 0 && !g_active) {
+    rc = snap::kArmInactive;
+  } else if (InterlockedCompareExchange(&c.state, snap::kCapIdle, cur) != cur) {
+    rc = snap::kArmBusy;  // хук успел взять запрос
+  } else if (want != 0) {
+    c.hash = want;
+    c.w = 0;
+    c.h = 0;
+    InterlockedExchange(&c.state, snap::kCapArmed);
+  }
+  LeaveCriticalSection(&g_lock);
+  return rc;
+#endif
 }
 
 // Копирует таблицы в DtSnapshot и обнуляет счётчики эпохи. 0 — готово; 1 — probe не

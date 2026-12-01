@@ -227,3 +227,147 @@ TEST(png_premultiply) {
   CHECK_EQ(out[0], 0x80804000u);  // 255*128/255=128, 128*128/255≈64
   CHECK_EQ(out[1], 0xFF0A141Eu);
 }
+
+namespace {
+
+// Детерминированные пиксели RGBA для кодировщика.
+uint8_t* make_rgba(uint32_t w, uint32_t h) {
+  uint8_t* p = static_cast<uint8_t*>(malloc(static_cast<size_t>(w) * h * 4));
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      uint8_t* o = p + (static_cast<size_t>(y) * w + x) * 4;
+      o[0] = static_cast<uint8_t>(x * 7 + y * 3);
+      o[1] = static_cast<uint8_t>((x ^ y) * 5);
+      o[2] = static_cast<uint8_t>(x * y + 11);
+      o[3] = static_cast<uint8_t>(255 - ((x + y) & 0xFF));
+    }
+  }
+  return p;
+}
+
+uint32_t rd_be32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+
+void roundtrip(uint32_t w, uint32_t h) {
+  uint8_t* rgba = make_rgba(w, h);
+  size_t bound = png::encode_bound(w, h);
+  size_t raw = (static_cast<size_t>(w) * 4 + 1) * h;
+  CHECK_EQ(bound, raw + 5 * ((raw + 65534) / 65535) + 64);
+  uint8_t* out = static_cast<uint8_t*>(malloc(bound));
+  size_t len = 0;
+  CHECK_EQ(png::encode_rgba_stored(rgba, w, h, out, bound, &len), png::kOk);
+  CHECK(len > 0 && len <= bound);
+  // Точная длина: сигнатура 8 + IHDR 25 + IDAT (12 + 2 + 5·блоков + raw + 4) + IEND 12.
+  CHECK_EQ(len, static_cast<size_t>(8 + 25 + 12 + 2 + 4 + 12) + raw + 5 * ((raw + 65534) / 65535));
+  png::Image img;
+  CHECK_EQ(png::decode(out, len, &img), png::kOk);
+  CHECK_EQ(img.w, w);
+  CHECK_EQ(img.h, h);
+  CHECK(img.rgba != nullptr && memcmp(img.rgba, rgba, static_cast<size_t>(w) * h * 4) == 0);
+  png::release(&img);
+  // Буфер на байт меньше — отказ без записи.
+  CHECK_EQ(png::encode_rgba_stored(rgba, w, h, out, bound - 1, &len), png::kErrDataSize);
+  CHECK_EQ(len, static_cast<size_t>(0));
+  free(out);
+  free(rgba);
+}
+
+}  // namespace
+
+TEST(png_encode_roundtrip) {
+  roundtrip(1, 1);
+  roundtrip(3, 5);
+  roundtrip(128, 128);  // 65664 байт сырых — два stored-блока
+  roundtrip(200, 100);
+  roundtrip(256, 256);
+}
+
+TEST(png_encode_wide_beyond_decoder) {
+  // Шире kMaxSide: декодер не возьмёт, проверяем IDAT напрямую через zlib.
+  const uint32_t w = 300, h = 2;
+  uint8_t* rgba = make_rgba(w, h);
+  size_t bound = png::encode_bound(w, h);
+  uint8_t* out = static_cast<uint8_t*>(malloc(bound));
+  size_t len = 0;
+  CHECK_EQ(png::encode_rgba_stored(rgba, w, h, out, bound, &len), png::kOk);
+  CHECK(memcmp(out + 12, "IHDR", 4) == 0);
+  CHECK_EQ(rd_be32(out + 16), w);
+  CHECK_EQ(rd_be32(out + 20), h);
+  CHECK(out[24] == 8 && out[25] == 6 && out[26] == 0 && out[27] == 0 && out[28] == 0);
+  CHECK_EQ(rd_be32(out + 29), png::crc32(out + 12, 17));
+  const size_t idat = 33;
+  const uint32_t ilen = rd_be32(out + idat);
+  CHECK(memcmp(out + idat + 4, "IDAT", 4) == 0);
+  CHECK(out[idat + 8] == 0x78 && out[idat + 9] == 0x01);
+  CHECK_EQ(rd_be32(out + idat + 8 + ilen), png::crc32(out + idat + 4, ilen + 4));
+  const size_t raw = (w * 4 + 1) * h;
+  uint8_t* plain = static_cast<uint8_t*>(malloc(raw));
+  size_t n = 0;
+  CHECK_EQ(png::zlib_decompress(out + idat + 8, ilen, plain, raw, &n), png::kOk);
+  CHECK_EQ(n, raw);
+  bool same = true;
+  for (uint32_t y = 0; y < h; ++y) {
+    if (plain[y * (w * 4 + 1)] != 0) same = false;
+    if (memcmp(plain + y * (w * 4 + 1) + 1, rgba + y * w * 4, w * 4) != 0) same = false;
+  }
+  CHECK(same);
+  CHECK(memcmp(out + len - 8, "IEND", 4) == 0);
+  CHECK_EQ(rd_be32(out + len - 4), 0xAE426082u);
+  free(plain);
+  free(out);
+  free(rgba);
+}
+
+TEST(png_encode_rejects) {
+  uint8_t px[4] = {1, 2, 3, 4};
+  uint8_t out[128];
+  size_t len = 7;
+  CHECK_EQ(png::encode_bound(0, 5), static_cast<size_t>(0));
+  CHECK_EQ(png::encode_bound(5, 0), static_cast<size_t>(0));
+  CHECK_EQ(png::encode_bound(0xFFFFFFFFu, 0xFFFFFFFFu), static_cast<size_t>(0));
+  CHECK_EQ(png::encode_rgba_stored(px, 0, 1, out, sizeof(out), &len), png::kErrDimensions);
+  CHECK_EQ(len, static_cast<size_t>(0));
+  CHECK_EQ(png::encode_rgba_stored(px, 1, 0, out, sizeof(out), &len), png::kErrDimensions);
+  CHECK_EQ(png::encode_rgba_stored(px, 0xFFFFFFFFu, 0xFFFFFFFFu, out, sizeof(out), &len), png::kErrTooLarge);
+  CHECK_EQ(png::encode_rgba_stored(nullptr, 1, 1, out, sizeof(out), &len), png::kErrDataSize);
+  CHECK_EQ(png::encode_rgba_stored(px, 1, 1, out, sizeof(out), &len), png::kOk);
+  CHECK_EQ(png::encode_bound(1, 1), static_cast<size_t>(5 + 5 + 64));
+}
+
+TEST(png_unpremultiply) {
+  // Альфа 0 → 0,0,0,0 независимо от цвета.
+  uint32_t z[2] = {0x00000000u, 0x00FF7F01u};
+  uint8_t o[8];
+  png::argb32_premul_to_rgba(z, 2, 1, o);
+  for (int i = 0; i < 8; ++i) CHECK_EQ(o[i], 0);
+  // premul(unpremul(p)) == p для любого допустимого p ≤ a; альфа сохраняется.
+  const uint32_t alphas[] = {1, 128, 255};
+  for (uint32_t a : alphas) {
+    bool ok = true;
+    for (uint32_t c = 0; c <= a; ++c) {
+      uint32_t v = (a << 24) | (c << 16) | ((a - c) << 8) | (c / 2);
+      uint8_t rgba[4];
+      png::argb32_premul_to_rgba(&v, 1, 1, rgba);
+      uint32_t back = 0;
+      png::rgba_to_argb32_premul(rgba, 1, 1, &back);
+      if (back != v || rgba[3] != a) ok = false;
+    }
+    CHECK(ok);
+  }
+  // Альфа 255: прямой цвет равен premul.
+  uint32_t v = 0xFF0A141Eu;
+  uint8_t rgba[4];
+  png::argb32_premul_to_rgba(&v, 1, 1, rgba);
+  CHECK(rgba[0] == 0x0A && rgba[1] == 0x14 && rgba[2] == 0x1E && rgba[3] == 0xFF);
+  // Альфа 128: 64 → 128 (округление), насыщение при p > a.
+  v = 0x807F0080u;
+  png::argb32_premul_to_rgba(&v, 1, 1, rgba);
+  CHECK_EQ(rgba[0], 253);  // (127·255 + 64) / 128
+  CHECK_EQ(rgba[1], 0);
+  CHECK_EQ(rgba[2], 255);  // 128 = a → 255
+  v = 0x01FF0000u;
+  png::argb32_premul_to_rgba(&v, 1, 1, rgba);
+  CHECK_EQ(rgba[0], 255);  // p > a — насыщение
+}
