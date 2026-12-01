@@ -16,7 +16,7 @@
 
 0. `build.cmd x64`: тесты — 0 failed; `[deps] OK cfgdark_theme_x64.dll` — только разрешённые модули (`kernel32`, `user32`, `gdi32`); в `out\x64\themes\default\` есть `icons.json` и `icons\save-dark.png`.
 1. **Подтверждение хеша.** В `out\x64\themes\default\icons\` вместо `save-dark.png` кладётся заметная заглушка 16×16 (ярко-пурпурный квадрат `#FF00FF` с прозрачной рамкой 1 px) под тем же именем → `load` → R1 → снимок. Меняется только «Сохранить». Сменилась другая кнопка или ни одна — **стоп**. Затем `unload`, вернуть `save-dark.png` (пересборка или копия из `themes\`).
-2. Кадр «до» → `load` (код 0; в строке успеха `cairo_pattern_create_for_surface=ok`, «значки: 1») → кадр «под темой»: «Сохранить» тёмный. Оба состояния кнопки: модуль без изменений; пробел, затем Ctrl+Z. `theme-stats`: `hooks.cairo_pattern_create_for_surface.swapped` > 0, `icons.hits[0]` > 0, `counters.icon_mutated` = 0, `patch.journal_full` = 0. Записать `self_ticks` / `samples` хука значков.
+2. Кадр «до» → `load` (код 0; в строке успеха `cairo_pattern_create_for_surface=ok`, «значки: 1») → кадр «под темой»: «Сохранить» тёмный. Оба состояния кнопки: модуль без изменений; пробел, затем Ctrl+Z. `theme-stats`: `hooks.cairo_pattern_create_for_surface.swapped` > 0, `icons.hits` содержит `{"index":0,"count":N}` с N > 0 (с ThemeStats v3 печатаются только ненулевые записи), `counters.icon_mutated` = 0, `patch.journal_full` = 0. Записать `self_ticks` / `samples` хука значков.
 3. `unload` (код 0) → R1 → кадр «после» совпадает с «до»: 0 отличий вне маски каретки. Значок остался тёмным — риск 6 архитектуры (1С держит паттерн), **стоп**.
 4. Повторный `load` → «Сохранить» снова тёмный.
 5. Три цикла `load` / `unload`, закрыть и открыть форму: процесс жив, `status` — модулей нет.

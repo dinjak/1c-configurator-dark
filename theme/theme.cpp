@@ -125,6 +125,14 @@ struct Icon {
 };
 Icon g_icons[icons::kMaxIcons];
 uint32_t g_icon_count = 0;  // готовых поверхностей; 0 — хук значков не ставится
+// Различные (w, h) таблицы — дешёвый отсев в хуке до data/stride и хеша; заполняется в
+// DtStart вместе с g_icon_count.
+struct IconSize {
+  int w;
+  int h;
+};
+IconSize g_icon_sizes[icons::kMaxIcons];
+uint32_t g_icon_size_count = 0;
 icons::Table g_icon_table;  // разбор icons.json (под g_lock)
 
 PatternCreateFn g_orig_pattern = nullptr;
@@ -352,7 +360,8 @@ __declspec(noinline) void __cdecl hook_pattern_add_color_stop_rgba(void* pattern
 }
 
 // Значок для паттерна: наша поверхность, если поверхность 1С из grphcs.dll совпала с
-// записью таблицы, иначе сама surface. Проверки по возрастанию цены; хеш — тем же путём,
+// записью таблицы, иначе сама surface. Проверки по возрастанию цены (размер — по списку
+// различных (w, h), ≤ 64, линейно; хешируются только совпавшие размеры); хеш — тем же путём,
 // что у probe (тип → формат → размер → data/stride → hash_argb32), без cairo_surface_flush.
 void* icon_for(void* surface, void* ret) {
   if (theme::caller_ctx(reinterpret_cast<uintptr_t>(ret), g_grphcs_base, g_grphcs_size) != color::kEditor) {
@@ -381,8 +390,9 @@ void* icon_for(void* surface, void* ret) {
   const int w = g_image_get_width(surface);
   const int h = g_image_get_height(surface);
   bool sized = false;
-  for (uint32_t i = 0; i < n; ++i) {
-    if (g_icons[i].w == w && g_icons[i].h == h) sized = true;
+  const uint32_t ns = g_icon_size_count;
+  for (uint32_t i = 0; i < ns && !sized; ++i) {
+    sized = g_icon_sizes[i].w == w && g_icon_sizes[i].h == h;
   }
   if (!sized) {
     bump(tstat::kIconSizeMiss);
@@ -575,9 +585,9 @@ DWORD load_palette() {
 // ---------------------------------------------------------------------------
 // Значки (M7): файлы — до cairo, поверхности — после геттеров и до патчей.
 
-// Файл темы целиком в HeapAlloc-буфер (≤ icons::kMaxFile). Возврат — этап ошибки или
-// kIconOk; *win32 — код ошибки.
-tstat::IconStage read_icon_file(const wchar_t* path, char** out, DWORD* out_bytes, uint32_t* win32) {
+// Файл темы целиком в HeapAlloc-буфер (≤ cap: icons::kMaxFile или icons::kMaxPngFile).
+// Возврат — этап ошибки или kIconOk; *win32 — код ошибки.
+tstat::IconStage read_icon_file(const wchar_t* path, size_t cap, char** out, DWORD* out_bytes, uint32_t* win32) {
   *out = nullptr;
   *out_bytes = 0;
   HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -597,7 +607,7 @@ tstat::IconStage read_icon_file(const wchar_t* path, char** out, DWORD* out_byte
     CloseHandle(f);
     return tstat::kIconSize;
   }
-  if (size.QuadPart <= 0 || size.QuadPart > static_cast<LONGLONG>(icons::kMaxFile)) {
+  if (size.QuadPart <= 0 || size.QuadPart > static_cast<LONGLONG>(cap)) {
     *win32 = size.QuadPart <= 0 ? ERROR_HANDLE_EOF : ERROR_FILE_TOO_LARGE;
     CloseHandle(f);
     return tstat::kIconSize;
@@ -651,7 +661,7 @@ bool load_icon_files() {
   char* text = nullptr;
   DWORD bytes = 0;
   uint32_t win32 = 0;
-  tstat::IconStage rs = read_icon_file(path, &text, &bytes, &win32);
+  tstat::IconStage rs = read_icon_file(path, icons::kMaxFile, &text, &bytes, &win32);
   if (rs != tstat::kIconOk) {
     st.icon_stage = static_cast<uint8_t>(rs);
     st.icon_win32 = win32;
@@ -679,7 +689,7 @@ bool load_icon_files() {
     }
     char* data = nullptr;
     win32 = 0;
-    if (read_icon_file(path, &data, &bytes, &win32) != tstat::kIconOk) {
+    if (read_icon_file(path, icons::kMaxPngFile, &data, &bytes, &win32) != tstat::kIconOk) {
       st.icon_win32 = win32;
       return false;
     }
@@ -725,6 +735,7 @@ void free_icon_pixels() {
 // (или патчей ещё не было); паттерны 1С держат свои ссылки, память освободит cairo.
 void destroy_icons() {
   g_icon_count = 0;
+  g_icon_size_count = 0;
   for (uint32_t i = 0; i < icons::kMaxIcons; ++i) {
     if (g_icons[i].surface != nullptr) {
       g_surface_destroy(g_icons[i].surface);
@@ -792,6 +803,15 @@ void build_icon_surfaces() {
     }
   }
   st.icon_index = 0xFF;
+  uint32_t ns = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    bool seen = false;
+    for (uint32_t j = 0; j < ns && !seen; ++j) {
+      seen = g_icon_sizes[j].w == g_icons[i].w && g_icon_sizes[j].h == g_icons[i].h;
+    }
+    if (!seen) g_icon_sizes[ns++] = IconSize{g_icons[i].w, g_icons[i].h};
+  }
+  g_icon_size_count = ns;
   g_icon_count = count;
   st.icons_loaded = static_cast<uint8_t>(count);
   st.icon_stage = tstat::kIconOk;

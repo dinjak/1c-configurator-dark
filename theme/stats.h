@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Диагностика и счётчики темы (M4a, значки — M7, версия 2): POD-структура, общая для DLL темы и загрузчика.
+// Диагностика и счётчики темы (M4a, значки — M7; версия 3 — 64 записи значков, шаг 2 «Кнопок диалогов»): POD-структура, общая для DLL темы и загрузчика.
 // Тема пишет её прямо в экспорте DtThemeStats (DATA): DtStart — диагностику старта,
 // хуки — счётчики (Interlocked), DtStop — итоги отката. Загрузчик читает её
 // ReadProcessMemory по RVA из файла (load при коде ≠ 0, load при успехе, unload после
@@ -12,7 +12,7 @@ namespace dt {
 namespace tstat {
 
 const uint32_t kMagic = 0x54484443;  // "CDHT"
-const uint32_t kVersion = 2;
+const uint32_t kVersion = 3;
 
 enum Hook : uint32_t { kHookSetRgb = 0, kHookSetRgba, kHookGlyphs, kHookStopRgba, kHookPatternSurface, kHooks };
 static const char* const kHookNames[kHooks] = {
@@ -86,7 +86,7 @@ static const char* const kPngErrorNames[kPngErrors] = {
     "ok",       "too_large", "signature", "chunk", "crc",   "header",    "unsupported", "dimensions",
     "order",    "no_memory", "zlib",      "inflate", "adler", "data_size", "filter",
 };
-const uint32_t kMaxIcons = 8;  // icons::kMaxIcons
+const uint32_t kMaxIcons = 64;  // icons::kMaxIcons
 
 const uint32_t kRoles = 2;  // color::kFill, color::kText
 static const char* const kRoleNames[kRoles] = {"fill", "text"};

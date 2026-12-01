@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Значки M7: разбор icons.json, проверка пути PNG, файлы темы и их копии рядом с DLL,
+// Значки M7 (шаг 2 «Кнопок диалогов» — пределы 1…256, 64 записи, сумма площадей): разбор icons.json, проверка пути PNG, файлы темы и их копии рядом с DLL,
 // декодирование save-dark.png нашим декодером (core/png).
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +20,21 @@ Table g_t;
 bool parse_str(const char* text, Diag* d) { return parse(text, strlen(text), &g_t, d); }
 
 bool path_ok(const char* s) { return valid_png_path(s, strlen(s)); }
+
+// icons.json из n записей с хешами 1…n; размер записи i — sides[i] (последний — для остальных).
+// 65 записей × ~70 байт — буфер с запасом.
+char g_big[8192];
+const char* many(unsigned n, const uint32_t (*sides)[2], unsigned nsides) {
+  size_t k = static_cast<size_t>(snprintf(g_big, sizeof(g_big), "{\"schema\":1,\"hash\":\"fnv1a64-argb32-v1\",\"icons\":["));
+  for (unsigned i = 0; i < n; ++i) {
+    const uint32_t* wh = sides[i < nsides ? i : nsides - 1];
+    k += static_cast<size_t>(snprintf(g_big + k, sizeof(g_big) - k,
+                                      "%s{\"hash\":\"%016x\",\"w\":%u,\"h\":%u,\"png\":\"icons/a.png\"}",
+                                      i ? "," : "", i + 1, wh[0], wh[1]));
+  }
+  snprintf(g_big + k, sizeof(g_big) - k, "]}");
+  return g_big;
+}
 
 // Ошибка разбора: статус, номер записи и пустая таблица.
 void expect_error(const char* text, Status st, uint8_t index) {
@@ -81,6 +96,20 @@ TEST(icons_parse_minimal) {
   CHECK_EQ(g_t.e[1].w, 8u);
   CHECK_EQ(g_t.e[1].h, 48u);
   CHECK(strcmp(g_t.e[1].png, "icons/a_b.C-1.png") == 0);
+  // Шаг 2 «Кнопок диалогов»: стороны 1…256 (шкуры 5×5, 85×10 и т. п.).
+  CHECK(parse_str(
+      "{\"schema\":1,\"hash\":\"fnv1a64-argb32-v1\",\"icons\":["
+      "{\"hash\":\"0000000000000002\",\"w\":1,\"h\":1,\"png\":\"icons/a.png\"},"
+      "{\"hash\":\"0000000000000003\",\"w\":256,\"h\":256,\"png\":\"icons/b.png\"},"
+      "{\"hash\":\"0000000000000004\",\"w\":85,\"h\":5,\"png\":\"icons/c.png\"}]}",
+      &d));
+  CHECK_EQ(g_t.count, 3u);
+  CHECK_EQ(g_t.e[0].w, 1u);
+  CHECK_EQ(g_t.e[0].h, 1u);
+  CHECK_EQ(g_t.e[1].w, 256u);
+  CHECK_EQ(g_t.e[1].h, 256u);
+  CHECK_EQ(g_t.e[2].w, 85u);
+  CHECK_EQ(g_t.e[2].h, 5u);
   // Пустой список — допустим (хук значков просто не ставится).
   CHECK(parse_str("{\"schema\":1,\"hash\":\"fnv1a64-argb32-v1\",\"icons\":[]}", &d));
   CHECK_EQ(g_t.count, 0u);
@@ -103,8 +132,12 @@ TEST(icons_parse_errors) {
       {"{\"hash\":\"bed9bf6a6507560\",\"w\":16,\"h\":16,\"png\":\"icons/a.png\"}", kErrHash, 0},
       {"{\"hash\":\"bed9bf6a6507560g\",\"w\":16,\"h\":16,\"png\":\"icons/a.png\"}", kErrHash, 0},
       {"{\"hash\":1,\"w\":16,\"h\":16,\"png\":\"icons/a.png\"}", kErrHash, 0},
-      {"{\"hash\":\"bed9bf6a6507560a\",\"w\":7,\"h\":16,\"png\":\"icons/a.png\"}", kErrSize, 0},
-      {"{\"hash\":\"bed9bf6a6507560a\",\"w\":16,\"h\":49,\"png\":\"icons/a.png\"}", kErrSize, 0},
+      {"{\"hash\":\"bed9bf6a6507560a\",\"w\":0,\"h\":16,\"png\":\"icons/a.png\"}", kErrSize, 0},
+      {"{\"hash\":\"bed9bf6a6507560a\",\"w\":16,\"h\":0,\"png\":\"icons/a.png\"}", kErrSize, 0},
+      {"{\"hash\":\"bed9bf6a6507560a\",\"w\":-1,\"h\":16,\"png\":\"icons/a.png\"}", kErrSize, 0},
+      // Площадь > kMaxArea (65536) при сторонах ≤ 256 недостижима: отказ по стороне 257.
+      {"{\"hash\":\"bed9bf6a6507560a\",\"w\":257,\"h\":256,\"png\":\"icons/a.png\"}", kErrSize, 0},
+      {"{\"hash\":\"bed9bf6a6507560a\",\"w\":256,\"h\":257,\"png\":\"icons/a.png\"}", kErrSize, 0},
       {"{\"hash\":\"bed9bf6a6507560a\",\"w\":16.5,\"h\":16,\"png\":\"icons/a.png\"}", kErrSize, 0},
       {"{\"hash\":\"bed9bf6a6507560a\",\"w\":\"16\",\"h\":16,\"png\":\"icons/a.png\"}", kErrSize, 0},
       {"{\"hash\":\"bed9bf6a6507560a\",\"w\":16,\"h\":16,\"png\":\"icons/../a.png\"}", kErrPath, 0},
@@ -120,15 +153,27 @@ TEST(icons_parse_errors) {
     snprintf(buf, sizeof(buf), "%s%s]}", head, cases[i].entries);
     expect_error(buf, cases[i].st, cases[i].index);
   }
-  // Девять записей — больше kMaxIcons.
-  size_t n = static_cast<size_t>(snprintf(buf, sizeof(buf), "%s", head));
-  for (unsigned i = 0; i < 9; ++i) {
-    n += static_cast<size_t>(snprintf(buf + n, sizeof(buf) - n,
-                                      "%s{\"hash\":\"%016x\",\"w\":16,\"h\":16,\"png\":\"icons/a.png\"}",
-                                      i ? "," : "", i + 1));
-  }
-  snprintf(buf + n, sizeof(buf) - n, "]}");
-  expect_error(buf, kErrTooMany, 0xFF);
+  // 64 записи — можно, 65 — больше kMaxIcons.
+  static const uint32_t k16[1][2] = {{16, 16}};
+  Diag dm;
+  CHECK(parse_str(many(kMaxIcons, k16, 1), &dm));
+  CHECK_EQ(g_t.count, kMaxIcons);
+  expect_error(many(kMaxIcons + 1, k16, 1), kErrTooMany, 0xFF);
+
+  // Сумма площадей: 4 × 256×256 = kMaxTotalArea — можно; ещё 1×1 — отказ на записи 4.
+  static const uint32_t kFull[5][2] = {{256, 256}, {256, 256}, {256, 256}, {256, 256}, {1, 1}};
+  CHECK(parse_str(many(4, kFull, 5), &dm));
+  CHECK_EQ(g_t.count, 4u);
+  expect_error(many(5, kFull, 5), kErrTooMany, 4);
+  // 3 × 256×256 + 255×256 = 261888: ещё 256 px (1×256) — ровно kMaxTotalArea, можно;
+  // ещё 258 px (3×86) — отказ на записи 4; сторона 257 проверяется раньше суммы.
+  static const uint32_t kMid[5][2] = {{256, 256}, {256, 256}, {256, 256}, {255, 256}, {1, 257}};
+  expect_error(many(5, kMid, 5), kErrSize, 4);
+  static const uint32_t kMid2[5][2] = {{256, 256}, {256, 256}, {256, 256}, {255, 256}, {3, 86}};
+  expect_error(many(5, kMid2, 5), kErrTooMany, 4);
+  static const uint32_t kMid3[5][2] = {{256, 256}, {256, 256}, {256, 256}, {255, 256}, {1, 256}};
+  CHECK(parse_str(many(5, kMid3, 5), &dm));
+  CHECK_EQ(g_t.count, 5u);
 
   // Корень и обёртка.
   expect_error("[]", kErrSchema, 0xFF);
@@ -210,7 +255,8 @@ TEST(icons_repo_json) {
   CHECK(ok);
   free(text);
   // «Сохранить» (активная кнопка), подтверждено заглушкой на M7 (measurements.md): 16×16, ARGB32, grphcs.dll.
-  CHECK_EQ(g_t.count, 1u);
+  // Плюс 58 шкур диалогов (кнопки 5 состояний, вкладки, флажки, радио, стрелка списка) — сопоставлены заглушками.
+  CHECK_EQ(g_t.count, 59u);
   CHECK_EQ(g_t.e[0].hash, 0xb11298152df3d16cull);
   CHECK_EQ(g_t.e[0].w, 16u);
   CHECK_EQ(g_t.e[0].h, 16u);
@@ -222,7 +268,7 @@ TEST(icons_save_dark_png) {
   size_t len = 0;
   CHECK(t::read_file("themes/default/icons/save-dark.png", &data, &len));
   if (data == nullptr) return;
-  CHECK(len <= kMaxFile);
+  CHECK(len <= kMaxPngFile);
   png::Image img;
   png::Error e = png::decode(reinterpret_cast<const uint8_t*>(data), len, &img);
   free(data);

@@ -133,6 +133,7 @@ bool parse(const char* text, size_t len, Table* out, Diag* d) {
     }
     static const char* const kKeys[] = {"hash", "w", "h", "png"};
     uint32_t i = 0;
+    uint32_t total = 0;  // сумма w*h принятых записей
     for (const json::Value* e = arr->child; e != nullptr && st == kOk; e = e->next, ++i) {
       at = static_cast<uint8_t>(i);
       if (e->type != json::kObject) {
@@ -151,6 +152,16 @@ bool parse(const char* text, size_t len, Table* out, Diag* d) {
         st = kErrSize;
         break;
       }
+      const uint32_t area = en.w * en.h;  // ≤ 256*256: без переполнения
+      if (area > kMaxArea) {
+        st = kErrSize;
+        break;
+      }
+      if (area > kMaxTotalArea - total) {
+        st = kErrTooMany;
+        break;
+      }
+      total += area;
       const json::Value* p = json::find(e, "png");
       if (p->type != json::kString || !valid_png_path(p->str, p->count)) {
         st = kErrPath;

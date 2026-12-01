@@ -2875,11 +2875,19 @@ void print_theme_stats(const dt::tstat::ThemeStats& s) {
     jstr(kIconGetterNames[k]);
   }
   jput(L']');
+  // Только ненулевые подмены (записей до 64): [{"index":i,"count":n}], по возрастанию index.
   jkey(&f, "hits");
   jput(L'[');
+  bool hf = true;
   for (uint32_t k = 0; k < kMaxIcons; ++k) {
-    if (k != 0) jput(L',');
-    ju64(s.icon_hits[k]);
+    if (s.icon_hits[k] == 0) continue;
+    if (!hf) jput(L',');
+    hf = false;
+    bool g = true;
+    jput(L'{');
+    jkv(&g, "index", k);
+    jkv(&g, "count", s.icon_hits[k]);
+    jput(L'}');
   }
   jput(L']');
   jput(L'}');

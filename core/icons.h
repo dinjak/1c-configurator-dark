@@ -9,10 +9,15 @@
 namespace dt {
 namespace icons {
 
-const uint32_t kMaxIcons = 8;
-const uint32_t kMinSide = 8;
-const uint32_t kMaxSide = 48;
-const size_t kMaxFile = 64 * 1024;  // предел и для icons.json, и для каждого PNG
+// Шаг 2 «Кнопок диалогов»: шкуры кнопок, вкладок, флажков (стороны 1…256 — предел core/png).
+// Пик памяти DtStart ≈ сумма площадей × 4 плюс один декодируемый PNG.
+const uint32_t kMaxIcons = 64;
+const uint32_t kMinSide = 1;
+const uint32_t kMaxSide = 256;
+const uint32_t kMaxArea = 65536;        // w*h одной записи
+const uint32_t kMaxTotalArea = 262144;  // сумма w*h всех записей (≈ 1 МБ поверхностей cairo)
+const size_t kMaxFile = 64 * 1024;      // icons.json
+const size_t kMaxPngFile = 256 * 1024;  // каждый PNG
 const size_t kMaxPath = 64;         // "icons/<имя>.png" с нулём
 
 enum Status : uint8_t {
@@ -23,9 +28,9 @@ enum Status : uint8_t {
   kErrMissing,     // нет обязательного ключа
   kErrUnknownKey,  // лишний ключ
   kErrHash,        // хеш не 16 шестнадцатеричных цифр
-  kErrSize,        // w/h вне 8…48 или не целое; PNG не совпал по размеру (DtStart)
+  kErrSize,        // w/h вне 1…256, не целое или w*h > kMaxArea; PNG не совпал по размеру (DtStart)
   kErrPath,        // путь PNG не icons/<[A-Za-z0-9_.-]>.png
-  kErrTooMany,     // записей больше kMaxIcons
+  kErrTooMany,     // записей больше kMaxIcons (запись 0xFF) или сумма w*h > kMaxTotalArea (запись — где превышено)
   kErrDuplicate,   // повтор хеша
   kStatuses
 };
