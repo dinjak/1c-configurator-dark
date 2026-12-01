@@ -12,6 +12,7 @@
 | `probe/` | Диагностическая DLL, только чтение |
 | `loader/` | Нативный загрузчик |
 | `tests/` | Юнит-тесты и `testlib.dll` для патч-движка |
+| `tools/` | `gen_skins.py` — генератор шкур диалогов по [skins.md](skins.md) |
 | `themes/default/` | `palette.json`, `icons.json`, `icons/*.png` |
 
 Сборка: `build.cmd x86|x64 [debug]` — vswhere → vcvarsall → `cl`/`link`, без CMake; `/MT /EHs-c- /GR- /O1 /GS /guard:cf /DYNAMICBASE`; артефакты в `out/<arch>/`; шаг проверки `dumpbin /dependents` — только `kernel32`, `user32`, `gdi32`.
@@ -65,6 +66,7 @@
 - Ошибка `icons.json` / PNG / функций cairo для значков — тема работает: хук значков `off`, `DtStart` 0, этап и коды в `DtThemeStats`, загрузчик печатает предупреждение. Функции значков (`cairo_surface_get_type`, `cairo_image_surface_get_{format,width,height,data,stride}`, `cairo_image_surface_create`, `cairo_surface_{status,flush,mark_dirty,destroy}`) не обязательны: отдельное поле `icon_getters_missing`, обязательные `getters_missing` не трогаются.
 - `DtStop` и `abort_start`: `g_active = 0` → `unpatch` → `wait_idle` → `Sleep(100)` → (только `DtStop`) сверка хеша своей поверхности с хешем из `DtStart`, расхождение — `icon_mutated` → `cairo_surface_destroy` своей ссылки → `release_cairo`. Ожидание не удалось — ничего не освобождается. Аварийный `DLL_PROCESS_DETACH`: cairo под loader lock не вызывается, ссылки на поверхности утекают намеренно.
 - `DtThemeStats` версии 3 (версия 2 — до шага 2, загрузчик её не читает): хук `cairo_pattern_create_for_surface` в `hooks`; счётчики `icon_own_surface`, `icon_not_image` (NULL или не IMAGE), `icon_not_argb32`, `icon_size_miss`, `icon_no_data` (data NULL или stride < 4w), `icon_hashed`, `icon_miss`, `icon_mutated` (вызовы не из `grphcs.dll` — `calls` минус сумма первых шести); блок значков: этап (`none`/`path`/`open`/`size`/`read`/`parse`/`png`/`surface`/`ok`), статус `icons.json`, код json и смещение, код png, номер записи, Win32, `icons_loaded`, `icon_getters_missing`, `icon_hits[64]`. `theme-stats` печатает его объектом `icons`; `hits` — только ненулевые: `[{"index":i,"count":n}]` по возрастанию `index`; строка успешного `load` — «значки: N».
+- Шкуры диалогов (шаг 2): рецепт дизайнера и таблица «файл → хеш 1С» — [skins.md](skins.md); PNG пересобираются `python -I tools/gen_skins.py --out <каталог>` (стандартная библиотека, пиксели 1С не нужны).
 
 ## Форматы
 

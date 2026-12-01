@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Значки M7 (шаг 2 «Кнопок диалогов» — пределы 1…256, 64 записи, сумма площадей): разбор icons.json, проверка пути PNG, файлы темы и их копии рядом с DLL,
-// декодирование save-dark.png нашим декодером (core/png).
+// декодирование save-dark.png нашим декодером (core/png); все PNG таблицы — размер, копия, хеш ≠ хешам 1С.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -323,6 +323,77 @@ TEST(icons_copy_beside_dll) {
     }
     free(copy);
     free(src);
+  }
+}
+
+// Все записи icons.json («Сохранить» и шкуры шага 2): PNG есть, ≤ kMaxPngFile, декодируется core/png,
+// размер = w×h записи, копия рядом с DLL совпадает побайтно, хеш нашей поверхности не равен ни одному
+// хешу таблицы (иначе своя поверхность подменилась бы повторно).
+TEST(icons_repo_png_all) {
+  char* text = nullptr;
+  size_t len = 0;
+  CHECK(t::read_file("themes/default/icons.json", &text, &len));
+  if (text == nullptr) return;
+  Diag d;
+  bool ok = parse(text, len, &g_t, &d);
+  free(text);
+  CHECK(ok);
+  if (!ok) return;
+  CHECK(g_t.count > 0u);
+#if defined(_WIN64)
+  const char* const out_dir = "out/x64/themes/default/";
+#else
+  const char* const out_dir = "out/x86/themes/default/";
+#endif
+  for (uint32_t i = 0; i < g_t.count; ++i) {
+    const Entry& e = g_t.e[i];
+    char rel[128], copy_rel[128];
+    snprintf(rel, sizeof(rel), "themes/default/%s", e.png);
+    snprintf(copy_rel, sizeof(copy_rel), "%s%s", out_dir, e.png);
+    bool good = false;
+
+    char* data = nullptr;
+    size_t dlen = 0;
+    bool have = t::read_file(rel, &data, &dlen);
+    CHECK(have);
+    if (have) {
+      bool fits = dlen <= kMaxPngFile;
+      CHECK(fits);
+      // Копия рядом с DLL (build.cmd): побайтно как в themes/default.
+      char* copy = nullptr;
+      size_t clen = 0;
+      bool have_copy = t::read_file(copy_rel, &copy, &clen);
+      CHECK(have_copy);
+      bool same = have_copy && clen == dlen && memcmp(copy, data, dlen) == 0;
+      CHECK(same);
+      free(copy);
+
+      png::Image img = {};
+      png::Error pe = png::decode(reinterpret_cast<const uint8_t*>(data), dlen, &img);
+      CHECK_EQ(pe, png::kOk);
+      if (pe == png::kOk) {
+        CHECK_EQ(img.w, e.w);
+        CHECK_EQ(img.h, e.h);
+        bool sized = img.w == e.w && img.h == e.h;
+        uint32_t* argb = static_cast<uint32_t*>(malloc(static_cast<size_t>(img.w) * img.h * 4));
+        CHECK(argb != nullptr);
+        if (argb != nullptr) {
+          png::rgba_to_argb32_premul(img.rgba, img.w, img.h, argb);
+          uint64_t hv = 0;
+          bool hashed = hash_argb32(argb, img.w, img.h, img.w * 4, &hv);
+          CHECK(hashed);
+          if (hv == 0) hv = 1;  // как в хуке темы
+          bool clash = false;
+          for (uint32_t j = 0; j < g_t.count; ++j) clash = clash || hv == g_t.e[j].hash;
+          CHECK(!clash);
+          good = fits && same && sized && hashed && !clash;
+          free(argb);
+        }
+        png::release(&img);
+      }
+    }
+    free(data);
+    if (!good) printf("  icons.json entry %u: %s\n", static_cast<unsigned>(i), e.png);
   }
 }
 
