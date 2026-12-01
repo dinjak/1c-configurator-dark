@@ -2348,6 +2348,25 @@ const uint32_t kPatchJournalFull = 8;  // индекс journal_full в dt::snap:
 const uint32_t kPatchJournal = 10;     // индекс journal
 static_assert(dt::tstat::kPatchStats == dt::snap::kPatchStats, "tstat: patch stats out of sync");
 
+// Значки (M7): этап не ok — строка-предупреждение в stderr (тема при этом работает).
+void warn_theme_icons(const dt::tstat::ThemeStats& s) {
+  using namespace dt::tstat;
+  if (s.icon_stage == kIconOk) return;
+  warn(L"предупреждение: значки не загружены, хук %hs выключен: этап %hs, статус %hs, json %lu @%lu, png %hs, "
+       L"запись %ld, Win32 %lu",
+       kHookNames[kHookPatternSurface], name_at(kIconStageNames, kIconStages, s.icon_stage),
+       name_at(kIconStatusNames, kIconStatuses, s.icon_status), static_cast<unsigned long>(s.icon_json_error),
+       static_cast<unsigned long>(s.icon_json_offset), name_at(kPngErrorNames, kPngErrors, s.icon_png_error),
+       s.icon_index == 0xFF ? -1L : static_cast<long>(s.icon_index), static_cast<unsigned long>(s.icon_win32));
+  bool none = true;
+  for (uint32_t k = 0; k < kIconGetters; ++k) {
+    if (!(s.icon_getters_missing & (1u << k))) continue;
+    warn(L"%s %hs", none ? L"; нет функций:" : L"", kIconGetterNames[k]);
+    none = false;
+  }
+  warn(L"\n");
+}
+
 // load при коде ≠ 0: одна строка в stderr. where — путь в palette.json из нашего разборщика;
 // выводятся только печатные ASCII.
 void print_theme_start_failed(const dt::tstat::ThemeStats& s) {
@@ -2379,6 +2398,7 @@ void print_theme_start_failed(const dt::tstat::ThemeStats& s) {
   }
   warn(L"%s; grphcs.dll: %s; журнал %lu, journal_full %lu\n", none ? L" —" : L"", s.grphcs ? L"есть" : L"нет",
        static_cast<unsigned long>(s.patch[kPatchJournal]), static_cast<unsigned long>(s.patch[kPatchJournalFull]));
+  if (s.icon_stage != kIconNone) warn_theme_icons(s);
 }
 
 // load при успехе: одна строка в stdout.
@@ -2388,9 +2408,11 @@ void print_theme_started(const dt::tstat::ThemeStats& s) {
   for (uint32_t k = 0; k < kHooks; ++k) {
     say(L" %hs=%hs", kHookNames[k], name_at(kHookStateNames, 4, s.hook_state[k]));
   }
-  say(L"; журнал %lu, journal_full %lu; grphcs.dll: %s; DtStart %lu мс\n",
-      static_cast<unsigned long>(s.patch[kPatchJournal]), static_cast<unsigned long>(s.patch[kPatchJournalFull]),
-      s.grphcs ? L"есть" : L"нет", static_cast<unsigned long>(s.start_ms));
+  say(L"; значки: %lu; журнал %lu, journal_full %lu; grphcs.dll: %s; DtStart %lu мс\n",
+      static_cast<unsigned long>(s.icons_loaded), static_cast<unsigned long>(s.patch[kPatchJournal]),
+      static_cast<unsigned long>(s.patch[kPatchJournalFull]), s.grphcs ? L"есть" : L"нет",
+      static_cast<unsigned long>(s.start_ms));
+  warn_theme_icons(s);
 }
 
 // theme-stats и unload: JSON в stdout, только числа и имена кодов.
@@ -2423,6 +2445,45 @@ void print_theme_stats(const dt::tstat::ThemeStats& s) {
   jkv(&f, "json_error", s.json_error);
   jkv(&f, "json_offset", s.json_offset);
   jkv(&f, "bytes", s.palette_bytes);
+  jput(L'}');
+  jraw(L"\n");
+
+  jkey(&top, "icons");
+  f = true;
+  jput(L'{');
+  jkey(&f, "stage");
+  jstr(name_at(kIconStageNames, kIconStages, s.icon_stage));
+  jkey(&f, "status");
+  jstr(name_at(kIconStatusNames, kIconStatuses, s.icon_status));
+  jkv(&f, "json_error", s.icon_json_error);
+  jkv(&f, "json_offset", s.icon_json_offset);
+  jkey(&f, "png_error");
+  jstr(name_at(kPngErrorNames, kPngErrors, s.icon_png_error));
+  jkey(&f, "index");
+  if (s.icon_index == 0xFF) {
+    jraw(L"null");
+  } else {
+    ju64(s.icon_index);
+  }
+  jkv(&f, "win32", s.icon_win32);
+  jkv(&f, "loaded", s.icons_loaded);
+  jkey(&f, "getters_missing");
+  jput(L'[');
+  bool gm = true;
+  for (uint32_t k = 0; k < kIconGetters; ++k) {
+    if (!(s.icon_getters_missing & (1u << k))) continue;
+    if (!gm) jput(L',');
+    gm = false;
+    jstr(kIconGetterNames[k]);
+  }
+  jput(L']');
+  jkey(&f, "hits");
+  jput(L'[');
+  for (uint32_t k = 0; k < kMaxIcons; ++k) {
+    if (k != 0) jput(L',');
+    ju64(s.icon_hits[k]);
+  }
+  jput(L']');
   jput(L'}');
   jraw(L"\n");
 

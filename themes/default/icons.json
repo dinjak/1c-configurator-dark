@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "hash": "fnv1a64-argb32-v1",
+  "icons": [
+    {"hash": "b11298152df3d16c", "w": 16, "h": 16, "png": "icons/save-dark.png"}
+  ]
+}

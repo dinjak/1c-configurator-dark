@@ -88,10 +88,11 @@ color::Ctx caller_ctx(uintptr_t ret, uintptr_t base, uintptr_t size) {
   return (size != 0 && ret >= base && ret - base < size) ? color::kEditor : color::kHelp;
 }
 
-bool palette_path(const wchar_t* module_path, wchar_t* out, size_t cap) {
-  static const wchar_t kTail[] = L"themes\\default\\palette.json";
+bool theme_file_path(const wchar_t* module_path, const char* rel, wchar_t* out, size_t cap) {
+  static const wchar_t kDir[] = L"themes\\default\\";
   if (cap == 0) return false;
   out[0] = 0;
+  if (rel == nullptr || rel[0] == 0) return false;
   size_t dir = 0;  // длина каталога с завершающим '\'
   bool found = false;
   for (size_t i = 0; module_path[i]; ++i) {
@@ -101,12 +102,21 @@ bool palette_path(const wchar_t* module_path, wchar_t* out, size_t cap) {
     }
   }
   if (!found) return false;
-  const size_t tail = sizeof(kTail) / sizeof(kTail[0]) - 1;
-  if (dir + tail + 1 > cap) return false;
+  const size_t mid = sizeof(kDir) / sizeof(kDir[0]) - 1;
+  size_t tail = 0;
+  for (; rel[tail]; ++tail) {
+    if (static_cast<unsigned char>(rel[tail]) >= 0x80) return false;
+  }
+  if (dir + mid + tail + 1 > cap) return false;
   for (size_t i = 0; i < dir; ++i) out[i] = module_path[i];
-  for (size_t i = 0; i < tail; ++i) out[dir + i] = kTail[i];
-  out[dir + tail] = 0;
+  for (size_t i = 0; i < mid; ++i) out[dir + i] = kDir[i];
+  for (size_t i = 0; i < tail; ++i) out[dir + mid + i] = rel[i] == '/' ? L'\\' : static_cast<wchar_t>(rel[i]);
+  out[dir + mid + tail] = 0;
   return true;
+}
+
+bool palette_path(const wchar_t* module_path, wchar_t* out, size_t cap) {
+  return theme_file_path(module_path, "palette.json", out, cap);
 }
 
 }  // namespace theme

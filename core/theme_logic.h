@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Логика решений темы (M4a) без WinAPI: квантование канала cairo, слот текста потока
 // (TextSlots), выбор исходного цвета текста (decide_text), контекст по вызывающему
-// (caller_ctx) и путь палитры (palette_path). Тестируется вне 1С.
+// (caller_ctx), путь палитры (palette_path) и файла темы (theme_file_path, M7). Тестируется
+// вне 1С.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -65,6 +66,11 @@ color::Ctx caller_ctx(uintptr_t ret, uintptr_t base, uintptr_t size);
 // <каталог module_path>\themes\default\palette.json в out (cap символов с нулём).
 // Ложь — в module_path нет '\' или результат не влезает; тогда out[0] = 0 (cap > 0).
 bool palette_path(const wchar_t* module_path, wchar_t* out, size_t cap);
+
+// <каталог module_path>\themes\default\<rel> (M7: icons.json, icons/<имя>.png). rel — ASCII,
+// уже проверенный (icons::valid_png_path или литерал); '/' заменяется на '\'. Ложь — как у
+// palette_path, а также пустой rel или байт вне ASCII.
+bool theme_file_path(const wchar_t* module_path, const char* rel, wchar_t* out, size_t cap);
 
 }  // namespace theme
 }  // namespace dt

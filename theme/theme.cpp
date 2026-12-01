@@ -6,9 +6,16 @@
 // Контекст — по адресу возврата: grphcs.dll → editor, прочие → help (без BeginPaint).
 // Палитра — <каталог DLL>\themes\default\palette.json, читается в DtStart.
 //
+// M7, значки: пятый хук cairo_pattern_create_for_surface (необязательный). Поверхность 1С
+// из grphcs.dll, IMAGE ARGB32 нужного размера с хешем пикселей из icons.json заменяется
+// нашей поверхностью того же размера (паттерн строит исходная функция). Наша поверхность
+// создаётся в DtStart cairo_image_surface_create и заполняется до патчей, пока её не видит
+// 1С; память принадлежит cairo, ссылка g_icons[i].surface — одна, отпускается в DtStop
+// после ожидания потоков. Ошибка icons.json / PNG — хук значков off, тема работает.
+//
 // SKIP-ONLY: меняются только аргументы цвета до отрисовки; у текста — cairo_save →
 // исходная set_source_rgba(текст, та же альфа) → исходная show_glyphs → cairo_restore.
-// Пиксели не пишутся, ничего не дорисовывается.
+// Пиксели не пишутся, ничего не дорисовывается (кроме своей поверхности значка в DtStart).
 //
 // В хуке: нет выделения памяти, блокировок, файлов, GetModuleHandle*; только Interlocked.
 // DllMain и хуки g_lock не берут; своих потоков нет. Счётчики и диагностика — прямо в
@@ -19,7 +26,10 @@
 
 #include "core/color.h"
 #include "core/dtstart.h"
+#include "core/hash.h"
+#include "core/icons.h"
 #include "core/json.h"
+#include "core/png.h"
 #include "core/theme_logic.h"
 #include "patch/patch.h"
 #include "patch/pe.h"
@@ -45,10 +55,15 @@ static_assert(color::kErrConflict + 1 == tstat::kPaletteStatuses, "tstat: color:
 static_assert(color::kHowKeep + 1 == tstat::kHows, "tstat: color::How names out of sync");
 static_assert(color::kRoleCount == tstat::kRoles, "tstat: roles out of sync");
 static_assert(sizeof(color::Diag::where) == sizeof(tstat::ThemeStats::where), "tstat: where size");
+static_assert(icons::kStatuses == tstat::kIconStatuses, "tstat: icons::Status names out of sync");
+static_assert(png::kErrFilter + 1 == tstat::kPngErrors, "tstat: png::Error names out of sync");
+static_assert(icons::kMaxIcons == tstat::kMaxIcons, "tstat: icon table size out of sync");
 
 // Константы cairo (cairo.h, стабильны с 1.0).
 const int kCairoPatternSolid = 0;  // CAIRO_PATTERN_TYPE_SOLID
 const int kCairoStatusSuccess = 0;
+const int kCairoSurfaceImage = 0;  // CAIRO_SURFACE_TYPE_IMAGE
+const int kCairoFormatArgb32 = 0;  // CAIRO_FORMAT_ARGB32
 
 const DWORD kModulePathCap = 520;  // буфер пути DLL и палитры
 const uint32_t kSampleMask = 15;   // замер QPC — каждый 16-й вызов хука
@@ -62,6 +77,9 @@ typedef void(__cdecl* CrFn)(void* cr);
 typedef void*(__cdecl* PtrOfPtrFn)(void* p);
 typedef int(__cdecl* IntOfPtrFn)(void* p);
 typedef int(__cdecl* GetRgbaFn)(void* pattern, double* r, double* g, double* b, double* a);
+typedef void*(__cdecl* PatternCreateFn)(void* surface);
+typedef unsigned char*(__cdecl* DataFn)(void* surface);
+typedef void*(__cdecl* ImageCreateFn)(int format, int w, int h);
 
 // ---------------------------------------------------------------------------
 // Состояние жизненного цикла (под g_lock: DtStart, DtStop)
@@ -95,6 +113,32 @@ CrFn g_restore = nullptr;
 PtrOfPtrFn g_get_source = nullptr;
 IntOfPtrFn g_pattern_get_type = nullptr;
 GetRgbaFn g_pattern_get_rgba = nullptr;
+
+// Значки (M7). Таблица и поверхности заполняются в DtStart до патчей, хук только читает.
+struct Icon {
+  uint64_t hash;      // хеш значка 1С (как у probe: 0 → 1)
+  uint64_t own_hash;  // хеш нашей поверхности после заполнения (сверка в DtStop)
+  int w;
+  int h;
+  void* surface;      // наша поверхность, одна ссылка; nullptr — нет
+  uint32_t* pixels;   // premultiplied ARGB32 из PNG, только на время DtStart (HeapAlloc)
+};
+Icon g_icons[icons::kMaxIcons];
+uint32_t g_icon_count = 0;  // готовых поверхностей; 0 — хук значков не ставится
+icons::Table g_icon_table;  // разбор icons.json (под g_lock)
+
+PatternCreateFn g_orig_pattern = nullptr;
+IntOfPtrFn g_surface_get_type = nullptr;
+IntOfPtrFn g_image_get_format = nullptr;
+IntOfPtrFn g_image_get_width = nullptr;
+IntOfPtrFn g_image_get_height = nullptr;
+DataFn g_image_get_data = nullptr;
+IntOfPtrFn g_image_get_stride = nullptr;
+ImageCreateFn g_image_create = nullptr;
+IntOfPtrFn g_surface_status = nullptr;
+CrFn g_surface_flush = nullptr;
+CrFn g_surface_mark_dirty = nullptr;
+CrFn g_surface_destroy = nullptr;
 
 }  // namespace
 
@@ -307,6 +351,82 @@ __declspec(noinline) void __cdecl hook_pattern_add_color_stop_rgba(void* pattern
   g_inflight.leave(slot);
 }
 
+// Значок для паттерна: наша поверхность, если поверхность 1С из grphcs.dll совпала с
+// записью таблицы, иначе сама surface. Проверки по возрастанию цены; хеш — тем же путём,
+// что у probe (тип → формат → размер → data/stride → hash_argb32), без cairo_surface_flush.
+void* icon_for(void* surface, void* ret) {
+  if (theme::caller_ctx(reinterpret_cast<uintptr_t>(ret), g_grphcs_base, g_grphcs_size) != color::kEditor) {
+    return surface;
+  }
+  if (surface == nullptr) {
+    bump(tstat::kIconNotImage);
+    return surface;
+  }
+  const uint32_t n = g_icon_count;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (g_icons[i].surface == surface) {
+      bump(tstat::kIconOwnSurface);
+      return surface;
+    }
+  }
+  // Геттеры image-поверхности — строго после проверки типа.
+  if (g_surface_get_type(surface) != kCairoSurfaceImage) {
+    bump(tstat::kIconNotImage);
+    return surface;
+  }
+  if (g_image_get_format(surface) != kCairoFormatArgb32) {
+    bump(tstat::kIconNotArgb32);
+    return surface;
+  }
+  const int w = g_image_get_width(surface);
+  const int h = g_image_get_height(surface);
+  bool sized = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (g_icons[i].w == w && g_icons[i].h == h) sized = true;
+  }
+  if (!sized) {
+    bump(tstat::kIconSizeMiss);
+    return surface;
+  }
+  const unsigned char* data = g_image_get_data(surface);
+  const int stride = g_image_get_stride(surface);
+  uint64_t hv = 0;
+  if (data == nullptr || stride < 4 * w ||
+      !hash_argb32(data, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(stride), &hv)) {
+    bump(tstat::kIconNoData);
+    return surface;
+  }
+  bump(tstat::kIconHashed);
+  if (hv == 0) hv = 1;  // как probe: его таблица хранит 0 как 1
+  for (uint32_t i = 0; i < n; ++i) {
+    if (g_icons[i].hash == hv && g_icons[i].w == w && g_icons[i].h == h) {
+      inc(&DtThemeStats.icon_hits[i]);
+      return g_icons[i].surface;
+    }
+  }
+  bump(tstat::kIconMiss);
+  return surface;
+}
+
+__declspec(noinline) void* __cdecl hook_pattern_create_for_surface(void* surface) {
+  uint32_t slot = g_inflight.enter();
+  void* r;
+  if (g_active) {
+    Sample s;
+    sample_begin(tstat::kHookPatternSurface, &s);
+    void* use = icon_for(surface, _ReturnAddress());
+    if (use != surface) inc(&DtThemeStats.hooks[tstat::kHookPatternSurface].swapped);
+    if (s.on) s.q0 = qpc();
+    r = g_orig_pattern(use);
+    if (s.on) s.q1 = qpc();
+    sample_end(tstat::kHookPatternSurface, s, color::kFill, color::kEditor, theme::kNoColor);
+  } else {
+    r = g_orig_pattern(surface);
+  }
+  g_inflight.leave(slot);
+  return r;
+}
+
 // ---------------------------------------------------------------------------
 // Жизненный цикл
 
@@ -452,6 +572,247 @@ DWORD load_palette() {
   return kStartOk;
 }
 
+// ---------------------------------------------------------------------------
+// Значки (M7): файлы — до cairo, поверхности — после геттеров и до патчей.
+
+// Файл темы целиком в HeapAlloc-буфер (≤ icons::kMaxFile). Возврат — этап ошибки или
+// kIconOk; *win32 — код ошибки.
+tstat::IconStage read_icon_file(const wchar_t* path, char** out, DWORD* out_bytes, uint32_t* win32) {
+  *out = nullptr;
+  *out_bytes = 0;
+  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (f == INVALID_HANDLE_VALUE) {
+    *win32 = GetLastError();
+    return tstat::kIconOpen;
+  }
+  LARGE_INTEGER size;
+  if (GetFileType(f) != FILE_TYPE_DISK) {
+    *win32 = ERROR_BAD_FILE_TYPE;
+    CloseHandle(f);
+    return tstat::kIconSize;
+  }
+  if (!GetFileSizeEx(f, &size)) {
+    *win32 = GetLastError();
+    CloseHandle(f);
+    return tstat::kIconSize;
+  }
+  if (size.QuadPart <= 0 || size.QuadPart > static_cast<LONGLONG>(icons::kMaxFile)) {
+    *win32 = size.QuadPart <= 0 ? ERROR_HANDLE_EOF : ERROR_FILE_TOO_LARGE;
+    CloseHandle(f);
+    return tstat::kIconSize;
+  }
+  const DWORD bytes = static_cast<DWORD>(size.QuadPart);
+  char* buf = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+  if (buf == nullptr) {
+    *win32 = ERROR_NOT_ENOUGH_MEMORY;
+    CloseHandle(f);
+    return tstat::kIconRead;
+  }
+  DWORD got = 0;
+  while (got < bytes) {
+    DWORD chunk = 0;
+    if (!ReadFile(f, buf + got, bytes - got, &chunk, nullptr)) {
+      *win32 = GetLastError();
+      break;
+    }
+    if (chunk == 0) break;
+    got += chunk;
+  }
+  CloseHandle(f);
+  if (got != bytes) {
+    if (*win32 == 0) *win32 = ERROR_HANDLE_EOF;
+    HeapFree(GetProcessHeap(), 0, buf);
+    return tstat::kIconRead;
+  }
+  *out = buf;
+  *out_bytes = bytes;
+  return tstat::kIconOk;
+}
+
+// icons.json → таблица → каждый PNG → premultiplied ARGB32 в g_icons[i].pixels. Истина —
+// всё прочитано; ложь — этап и коды в DtThemeStats, значков нет (тема продолжает).
+bool load_icon_files() {
+  tstat::ThemeStats& st = DtThemeStats;
+  st.icon_index = 0xFF;
+  st.icon_stage = tstat::kIconPath;
+  wchar_t self_path[kModulePathCap];
+  DWORD n = GetModuleFileNameW(g_instance, self_path, kModulePathCap);
+  if (n == 0 || n >= kModulePathCap) {
+    st.icon_win32 = n == 0 ? GetLastError() : static_cast<uint32_t>(ERROR_INSUFFICIENT_BUFFER);
+    return false;
+  }
+  self_path[n] = 0;
+  wchar_t path[kModulePathCap];
+  if (!theme::theme_file_path(self_path, "icons.json", path, kModulePathCap)) {
+    st.icon_win32 = ERROR_BUFFER_OVERFLOW;
+    return false;
+  }
+  char* text = nullptr;
+  DWORD bytes = 0;
+  uint32_t win32 = 0;
+  tstat::IconStage rs = read_icon_file(path, &text, &bytes, &win32);
+  if (rs != tstat::kIconOk) {
+    st.icon_stage = static_cast<uint8_t>(rs);
+    st.icon_win32 = win32;
+    return false;
+  }
+  st.icon_stage = tstat::kIconParse;
+  icons::Diag d;
+  bool ok = icons::parse(text, bytes, &g_icon_table, &d);
+  HeapFree(GetProcessHeap(), 0, text);
+  if (!ok) {
+    st.icon_status = static_cast<uint8_t>(d.status);
+    st.icon_json_error = d.json_error;
+    st.icon_json_offset = d.json_offset;
+    st.icon_index = d.index;
+    return false;
+  }
+
+  st.icon_stage = tstat::kIconPng;
+  for (uint32_t i = 0; i < g_icon_table.count; ++i) {
+    const icons::Entry& e = g_icon_table.e[i];
+    st.icon_index = static_cast<uint8_t>(i);
+    if (!theme::theme_file_path(self_path, e.png, path, kModulePathCap)) {
+      st.icon_win32 = ERROR_BUFFER_OVERFLOW;
+      return false;
+    }
+    char* data = nullptr;
+    win32 = 0;
+    if (read_icon_file(path, &data, &bytes, &win32) != tstat::kIconOk) {
+      st.icon_win32 = win32;
+      return false;
+    }
+    png::Image img;
+    png::Error pe = png::decode(reinterpret_cast<const uint8_t*>(data), bytes, &img);
+    HeapFree(GetProcessHeap(), 0, data);
+    if (pe != png::kOk) {
+      st.icon_png_error = static_cast<uint8_t>(pe);
+      return false;
+    }
+    if (img.w != e.w || img.h != e.h) {
+      png::release(&img);
+      st.icon_status = icons::kErrSize;
+      return false;
+    }
+    uint32_t* px = static_cast<uint32_t*>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(e.w) * e.h * 4));
+    if (px == nullptr) {
+      png::release(&img);
+      st.icon_win32 = ERROR_NOT_ENOUGH_MEMORY;
+      return false;
+    }
+    png::rgba_to_argb32_premul(img.rgba, e.w, e.h, px);
+    png::release(&img);
+    g_icons[i].pixels = px;
+    g_icons[i].hash = e.hash != 0 ? e.hash : 1;
+    g_icons[i].w = static_cast<int>(e.w);
+    g_icons[i].h = static_cast<int>(e.h);
+  }
+  st.icon_index = 0xFF;
+  return true;
+}
+
+void free_icon_pixels() {
+  for (uint32_t i = 0; i < icons::kMaxIcons; ++i) {
+    if (g_icons[i].pixels != nullptr) {
+      HeapFree(GetProcessHeap(), 0, g_icons[i].pixels);
+      g_icons[i].pixels = nullptr;
+    }
+  }
+}
+
+// Отпустить свои ссылки на поверхности. Только когда хуки сняты и потоки дождались
+// (или патчей ещё не было); паттерны 1С держат свои ссылки, память освободит cairo.
+void destroy_icons() {
+  g_icon_count = 0;
+  for (uint32_t i = 0; i < icons::kMaxIcons; ++i) {
+    if (g_icons[i].surface != nullptr) {
+      g_surface_destroy(g_icons[i].surface);
+      g_icons[i].surface = nullptr;
+    }
+  }
+}
+
+template <typename Fn>
+void resolve_icon(HMODULE m, const char* name, tstat::IconGetter bit, Fn* out) {
+  *out = reinterpret_cast<Fn>(GetProcAddress(m, name));
+  if (*out == nullptr) DtThemeStats.icon_getters_missing |= 1u << bit;
+}
+
+// Свои поверхности: create → status → flush → строки через get_data/get_stride →
+// mark_dirty. До патчей: 1С их ещё не видит, запись пикселей — только в свою поверхность.
+// Ошибка — созданные отпускаются, значков нет (этап surface).
+void build_icon_surfaces() {
+  tstat::ThemeStats& st = DtThemeStats;
+  st.icon_stage = tstat::kIconSurface;
+  const HMODULE m = g_cairo_pin;
+  resolve_icon(m, "cairo_surface_get_type", tstat::kIgSurfaceGetType, &g_surface_get_type);
+  resolve_icon(m, "cairo_image_surface_get_format", tstat::kIgImageGetFormat, &g_image_get_format);
+  resolve_icon(m, "cairo_image_surface_get_width", tstat::kIgImageGetWidth, &g_image_get_width);
+  resolve_icon(m, "cairo_image_surface_get_height", tstat::kIgImageGetHeight, &g_image_get_height);
+  resolve_icon(m, "cairo_image_surface_get_data", tstat::kIgImageGetData, &g_image_get_data);
+  resolve_icon(m, "cairo_image_surface_get_stride", tstat::kIgImageGetStride, &g_image_get_stride);
+  resolve_icon(m, "cairo_image_surface_create", tstat::kIgImageCreate, &g_image_create);
+  resolve_icon(m, "cairo_surface_status", tstat::kIgSurfaceStatus, &g_surface_status);
+  resolve_icon(m, "cairo_surface_flush", tstat::kIgSurfaceFlush, &g_surface_flush);
+  resolve_icon(m, "cairo_surface_mark_dirty", tstat::kIgSurfaceMarkDirty, &g_surface_mark_dirty);
+  resolve_icon(m, "cairo_surface_destroy", tstat::kIgSurfaceDestroy, &g_surface_destroy);
+  if (st.icon_getters_missing != 0) return;
+
+  const uint32_t count = g_icon_table.count;
+  for (uint32_t i = 0; i < count; ++i) {
+    Icon& ic = g_icons[i];
+    st.icon_index = static_cast<uint8_t>(i);
+    void* s = g_image_create(kCairoFormatArgb32, ic.w, ic.h);
+    if (s == nullptr) {
+      destroy_icons();
+      return;
+    }
+    ic.surface = s;  // ошибочная (nil) поверхность cairo тоже отпускается destroy
+    if (g_surface_status(s) != kCairoStatusSuccess) {
+      destroy_icons();
+      return;
+    }
+    g_surface_flush(s);
+    unsigned char* data = g_image_get_data(s);
+    const int stride = g_image_get_stride(s);
+    if (data == nullptr || stride < 4 * ic.w) {
+      destroy_icons();
+      return;
+    }
+    for (int y = 0; y < ic.h; ++y) {
+      memcpy(data + static_cast<size_t>(y) * stride, ic.pixels + static_cast<size_t>(y) * ic.w,
+             static_cast<size_t>(ic.w) * 4);
+    }
+    g_surface_mark_dirty(s);
+    if (!hash_argb32(data, static_cast<uint32_t>(ic.w), static_cast<uint32_t>(ic.h), static_cast<uint32_t>(stride),
+                     &ic.own_hash)) {
+      destroy_icons();
+      return;
+    }
+  }
+  st.icon_index = 0xFF;
+  g_icon_count = count;
+  st.icons_loaded = static_cast<uint8_t>(count);
+  st.icon_stage = tstat::kIconOk;
+}
+
+// DtStop после ожидания потоков: наша поверхность не должна меняться (1С в неё не пишет).
+void check_icons_mutated() {
+  for (uint32_t i = 0; i < g_icon_count; ++i) {
+    const Icon& ic = g_icons[i];
+    const unsigned char* data = g_image_get_data(ic.surface);
+    const int stride = g_image_get_stride(ic.surface);
+    uint64_t hv = 0;
+    if (data == nullptr || stride < 4 * ic.w ||
+        !hash_argb32(data, static_cast<uint32_t>(ic.w), static_cast<uint32_t>(ic.h), static_cast<uint32_t>(stride),
+                     &hv) ||
+        hv != ic.own_hash) {
+      bump(tstat::kIconMutated);
+    }
+  }
+}
+
 // Откат после неудачного DtStart (шаг 5 и дальше): хуки не активны, но поток мог войти
 // в хук и вызвать исходную функцию — ждём его, прежде чем загрузчик выгрузит DLL. Не
 // дождались — DLL выгружать нельзя: ссылка на cairo и защита остаются, код с флагом
@@ -465,6 +826,7 @@ DWORD abort_start(DWORD code) {
     return kStartKeepLoaded | code;
   }
   Sleep(100);  // поток мог пройти стаб, но ещё не войти в счётчик
+  destroy_icons();
   release_cairo();
   close_guard();
   return code;
@@ -483,6 +845,8 @@ DWORD start_steps() {
     close_guard();
     return prc;
   }
+  // (4a) значки, M7: файлы до cairo; ошибка — без значков, тема продолжает.
+  const bool icon_files = load_icon_files();
   // (5) cairo.dll, геттеры (адреса до патча — исходные), хуки, IAT.
   if (!GetModuleHandleExW(0, L"cairo.dll", &g_cairo_pin)) {
     g_cairo_pin = nullptr;
@@ -510,6 +874,8 @@ DWORD start_steps() {
     st.grphcs = 1;
   }
   g_slots.reset();
+  // (4b) свои поверхности значков — до патчей; дальше откат только через abort_start.
+  if (icon_files) build_icon_surfaces();
 
   g_engine.init(g_instance);
   struct Spec {
@@ -523,8 +889,11 @@ DWORD start_steps() {
       {reinterpret_cast<void*>(&hook_show_glyphs), reinterpret_cast<void**>(&g_orig_glyphs), true},
       {reinterpret_cast<void*>(&hook_pattern_add_color_stop_rgba), reinterpret_cast<void**>(&g_orig_stop_rgba),
        false},
+      {reinterpret_cast<void*>(&hook_pattern_create_for_surface), reinterpret_cast<void**>(&g_orig_pattern), false},
   };
   for (uint32_t k = 0; k < tstat::kHooks; ++k) {
+    // Значков нет — хук значков не ставится (off).
+    if (k == tstat::kHookPatternSurface && g_icon_count == 0) continue;
     patch::Status s = g_engine.hook_export(g_cairo_pin, tstat::kHookNames[k], specs[k].hook, specs[k].orig);
     st.hook_patch[k] = static_cast<uint8_t>(s);
     if (s == patch::kOk) {
@@ -579,6 +948,7 @@ DWORD start_locked() {
   const uint64_t q0 = qpc();
 
   DWORD rc = start_steps();
+  free_icon_pixels();  // пиксели PNG нужны только для заполнения поверхностей
 
   const uint64_t ticks = qpc() - q0;
   st.start_ms = st.qpc_freq != 0 ? static_cast<uint32_t>(ticks * 1000 / st.qpc_freq) : 0;
@@ -591,8 +961,9 @@ DWORD start_locked() {
 // DllMain — под loader lock: на attach только HINSTANCE, DisableThreadLibraryCalls и
 // критическая секция. На detach с reserved == NULL без DtStop (журнал или хуки не пусты) —
 // аварийный откат unpatch(kLoaderLock): без FreeLibrary, второго обхода и ожидания;
-// ссылка на cairo.dll не освобождается (намеренная утечка). Затем закрыть защиту и удалить
-// критическую секцию. g_lock не берётся; файлов нет.
+// ссылка на cairo.dll и ссылки на свои поверхности значков не освобождаются (намеренная
+// утечка: cairo под loader lock не вызывается). Затем закрыть защиту и удалить критическую
+// секцию. g_lock не берётся; файлов нет.
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
     g_instance = instance;
@@ -640,7 +1011,9 @@ extern "C" DWORD WINAPI DtStop(LPVOID) {
     if (journal != 0) copy_patch_stats(journal);
     if (g_inflight.wait_idle(3000)) {
       Sleep(100);  // поток мог пройти стаб, но ещё не войти в счётчик
-      // GDI-объектов на M4a нет.
+      // GDI-объектов на M4a нет. Свои поверхности значков — только после ожидания.
+      check_icons_mutated();
+      destroy_icons();
       release_cairo();
       close_guard();
     } else {

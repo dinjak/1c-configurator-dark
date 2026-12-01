@@ -6,7 +6,7 @@
 
 | Каталог | Что внутри |
 |---|---|
-| `core/` | Без WinAPI-хуков, тестируется вне 1С: `color` (движок цвета), `json` (строгий парсер, ≤ 256 КБ), `png` (свой inflate, 8-bit RGBA/RGB), `hash` (FNV-1a/64 по пикселям без stride), `dup` (детектор дублей), `glyph_layout`, `probe_stats` (таблицы и гистограммы probe), `theme_logic` (слот текста, контекст по вызывающему, путь палитры) |
+| `core/` | Без WinAPI-хуков, тестируется вне 1С: `color` (движок цвета), `json` (строгий парсер, ≤ 256 КБ), `png` (свой inflate, 8-bit RGBA/RGB), `hash` (FNV-1a/64 по пикселям без stride), `dup` (детектор дублей), `glyph_layout`, `probe_stats` (таблицы и гистограммы probe), `theme_logic` (слот текста, контекст по вызывающему, пути палитры и файлов темы), `icons` (разбор `icons.json`, проверка пути PNG; M7) |
 | `patch/` | Разбор PE, патчи EAT и IAT (включая delay-load), стабы, журнал отката |
 | `theme/` | DLL темы |
 | `probe/` | Диагностическая DLL, только чтение |
@@ -56,6 +56,15 @@
 
 - В `cairo_pattern_create_for_surface`: поверхность IMAGE, ARGB32, размер из таблицы → хеш данных (только чтение) → совпадение → исходная функция с нашей поверхностью.
 - Наша поверхность создаётся при старте через `cairo_image_surface_create`, память принадлежит cairo — паттерны, которые 1С держит после выгрузки, не висят.
+
+**M7 (тема), реализация:**
+
+- Пятый хук темы `cairo_pattern_create_for_surface` (`cairo.dll`, EAT со стабом + IAT, как остальные; необязательный — нет экспорта → `absent`). Порядок в хуке: `inflight.enter`; при `g_active` проверки по возрастанию цены: вызывающий в `grphcs.dll` (тот же диапазон, что у контекста; счётчики `caller_*` этот хук не трогает) → поверхность не наша → не NULL и IMAGE → ARGB32 → (w, h) есть в таблице → `get_data` ≠ NULL и stride ≥ 4w → `hash_argb32` → поиск в таблице (≤ 8 записей). Совпало — исходная функция с нашей поверхностью, иначе с поверхностью 1С; `leave`; возвращается результат исходной функции. Хеш — тем же путём, что у probe (`probe/probe.cpp`, `collect_pattern`): без `cairo_surface_flush`, хеш 0 считается 1. Кэша по указателю нет.
+- Таблица: `<каталог DLL>\themes\default\icons.json` + `icons\*.png`, читаются один раз в `DtStart` после палитры и до патчей (`core/icons` — разбор и проверка пути, без WinAPI; путь — `theme::theme_file_path`). Ограничения: `"schema": 1`, `"hash": "fnv1a64-argb32-v1"` строго, записей ≤ 8, `w`/`h` целые 8…48, хеш — 16 hex, повтор хеша — ошибка; путь — только `icons/<[A-Za-z0-9_.-]>.png` без `..`, `\`, `:`, абсолютных и имён устройств Windows; файл (и `icons.json`, и PNG) ≤ 64 КБ и только `FILE_TYPE_DISK`; PNG (`core/png`) по размеру равен w × h. Пустой список допустим — хук значков не ставится.
+- Своя поверхность в `DtStart`, до патчей: `cairo_image_surface_create(ARGB32, w, h)` → `cairo_surface_status` → `flush` → строки через `get_data`/`get_stride` (premultiplied ARGB32 из PNG) → `mark_dirty`; хеш своей поверхности запоминается. Запрещены `cairo_image_surface_create_for_data`, `set_user_data`, `set_mime_data`, `create_from_png_stream` — никаких наших буферов и колбэков, к которым cairo обратится после выгрузки. Своя ссылка одна (`g_icons[i].surface`).
+- Ошибка `icons.json` / PNG / функций cairo для значков — тема работает: хук значков `off`, `DtStart` 0, этап и коды в `DtThemeStats`, загрузчик печатает предупреждение. Функции значков (`cairo_surface_get_type`, `cairo_image_surface_get_{format,width,height,data,stride}`, `cairo_image_surface_create`, `cairo_surface_{status,flush,mark_dirty,destroy}`) не обязательны: отдельное поле `icon_getters_missing`, обязательные `getters_missing` не трогаются.
+- `DtStop` и `abort_start`: `g_active = 0` → `unpatch` → `wait_idle` → `Sleep(100)` → (только `DtStop`) сверка хеша своей поверхности с хешем из `DtStart`, расхождение — `icon_mutated` → `cairo_surface_destroy` своей ссылки → `release_cairo`. Ожидание не удалось — ничего не освобождается. Аварийный `DLL_PROCESS_DETACH`: cairo под loader lock не вызывается, ссылки на поверхности утекают намеренно.
+- `DtThemeStats` версии 2: хук `cairo_pattern_create_for_surface` в `hooks`; счётчики `icon_own_surface`, `icon_not_image` (NULL или не IMAGE), `icon_not_argb32`, `icon_size_miss`, `icon_no_data` (data NULL или stride < 4w), `icon_hashed`, `icon_miss`, `icon_mutated` (вызовы не из `grphcs.dll` — `calls` минус сумма первых шести); блок значков: этап (`none`/`path`/`open`/`size`/`read`/`parse`/`png`/`surface`/`ok`), статус `icons.json`, код json и смещение, код png, номер записи, Win32, `icons_loaded`, `icon_getters_missing`, `icon_hits[8]`. `theme-stats` печатает его объектом `icons`, строка успешного `load` — «значки: N».
 
 ## Форматы
 
@@ -236,3 +245,6 @@
 | M5: скрытые окна WebKit в области `webkit` | ✅ да (2026-11-30) |
 | M5: умолчание перерисовки `load`/`unload` | R1 `all` + R4 `webkit` (2026-11-30, выбрал оркестратор по делегированию владельца «сам принимай решения», по замеру M5, [measurements.md](measurements.md) «Перерисовка (веха M5)»); R3x отклонён |
 | Схема редактора | «ровно как в моей схеме» (2026-11-30): операторы `#C82626`, комментарии `#4585B8`, препроцессор `#BA3E00` без осветления 2026-11-22; контраст к `#202028` ниже 4,5 принят. Явные записи и неподвижные точки `min_contrast` не проходят — он только в правиле для неизвестных цветов |
+| M7: хук темы `cairo_pattern_create_for_surface` | ✅ «Да, разрешаю» (2026-12-01) |
+| M7: SKIP-ONLY для своей поверхности значка | запрещено писать пиксели только в чужие (1С) поверхности; своя поверхность, созданная cairo и заполненная один раз в `DtStart` до того, как её увидит 1С, допустима (2026-12-01) |
+| M7: ошибка или отсутствие `icons.json` / PNG | тема работает: хук значков не ставится (`off`), этап и код ошибки в статистике, загрузчик печатает предупреждение, `DtStart` возвращает 0 (2026-12-01) |

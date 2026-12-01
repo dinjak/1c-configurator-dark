@@ -136,3 +136,30 @@ TEST(theme_palette_path) {
   CHECK(!palette_path(L"", out, 64));
   CHECK(!palette_path(L"D:\\t.dll", out, 0));
 }
+
+TEST(theme_file_path_icons) {
+  wchar_t out[80];
+  CHECK(theme_file_path(L"D:\\x\\out\\x64\\cfgdark_theme_x64.dll", "icons.json", out, 80));
+  CHECK(wcscmp(out, L"D:\\x\\out\\x64\\themes\\default\\icons.json") == 0);
+  // '/' пути из icons.json → '\'.
+  CHECK(theme_file_path(L"D:\\x\\t.dll", "icons/save-dark.png", out, 80));
+  CHECK(wcscmp(out, L"D:\\x\\themes\\default\\icons\\save-dark.png") == 0);
+  // palette_path — тот же путь с "palette.json".
+  wchar_t pal[80];
+  CHECK(palette_path(L"D:\\x\\t.dll", pal, 80));
+  CHECK(theme_file_path(L"D:\\x\\t.dll", "palette.json", out, 80));
+  CHECK(wcscmp(out, pal) == 0);
+  // Впритык: каталог 3 + "themes\default\" 15 + "icons.json" 10 + нуль = 29.
+  CHECK(theme_file_path(L"D:\\t.dll", "icons.json", out, 29));
+  out[0] = L'x';
+  CHECK(!theme_file_path(L"D:\\t.dll", "icons.json", out, 28));
+  CHECK_EQ(out[0], L'\0');
+  // Пустой rel, байт вне ASCII, путь модуля без '\'.
+  out[0] = L'x';
+  CHECK(!theme_file_path(L"D:\\t.dll", "", out, 80));
+  CHECK_EQ(out[0], L'\0');
+  CHECK(!theme_file_path(L"D:\\t.dll", nullptr, out, 80));
+  CHECK(!theme_file_path(L"D:\\t.dll", "icons/\xD0\xB0.png", out, 80));
+  CHECK(!theme_file_path(L"t.dll", "icons.json", out, 80));
+  CHECK(!theme_file_path(L"D:\\t.dll", "icons.json", out, 0));
+}
